@@ -7,12 +7,13 @@ script_text = os.environ.get("SCRIPT_TEXT", topic)
 raw_url = os.environ["RAW_URL"]
 wp_callback = os.environ["WP_CALLBACK"]
 wp_secret = os.environ["WP_SECRET"]
-groq_key = os.environ["GROQ_API_KEY"]
-pexels_key = os.environ["PEXELS_API_KEY"]
+groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
 gh_token = os.environ["GH_TOKEN"]
 repo = os.environ["REPO_NAME"]
 
 raw_file = f"raw_{post_id}.mp4"
+wav_file = f"audio_{post_id}.wav"
 srt_file = f"subs_{post_id}.srt"
 broll_composed = f"broll_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
@@ -24,6 +25,9 @@ with open(raw_file, "wb") as f:
     for chunk in r.iter_content(chunk_size=8192):
         f.write(chunk)
 
+# Extract clean 16kHz WAV audio via FFmpeg (fixes PyAV metadata_errors bug)
+subprocess.run(["ffmpeg", "-y", "-i", raw_file, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_file], check=True)
+
 # Get video duration using ffprobe
 dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", raw_file]
 duration = float(subprocess.check_output(dur_cmd).decode().strip())
@@ -31,57 +35,59 @@ print(f"Video duration: {duration:.2f}s")
 
 # 2. Ask Groq AI for 3 Exact 2-Word B-Roll Search Queries
 print("2. Generating smart B-roll keywords via Groq...")
-keywords = ["artificial intelligence", "technology data", "world news"]
-try:
-    groq_res = requests.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-        json={
-            "model": "llama-3.1-8b-instant",
-            "messages": [
-                {"role": "system", "content": "Return ONLY a valid JSON array of 3 short 2-word English stock video search queries matching the topic. Example: [\"military jet\", \"stock market\", \"ai robot\"]"},
-                {"role": "user", "content": f"Topic: {topic}. Script: {script_text[:600]}"}
-            ],
-            "temperature": 0.3
-        },
-        timeout=15
-    )
-    raw_kw = groq_res.json()["choices"][0]["message"]["content"].strip()
-    start_idx = raw_kw.find("[")
-    end_idx = raw_kw.rfind("]") + 1
-    if start_idx != -1 and end_idx != -1:
-        keywords = json.loads(raw_kw[start_idx:end_idx])[:3]
-except Exception as e:
-    print("Groq keyword fallback used:", e)
+keywords = [topic[:25], "artificial intelligence", "digital technology"]
+if groq_key:
+    try:
+        groq_res = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [
+                    {"role": "system", "content": "Return ONLY a valid JSON array of 3 short 2-word English stock video search queries matching the topic. Example: [\"military jet\", \"stock market\", \"ai robot\"]"},
+                    {"role": "user", "content": f"Topic: {topic}. Script: {script_text[:600]}"}
+                ],
+                "temperature": 0.3
+            },
+            timeout=15
+        )
+        res_json = groq_res.json()
+        if "choices" in res_json:
+            raw_kw = res_json["choices"][0]["message"]["content"].strip()
+            start_idx = raw_kw.find("[")
+            end_idx = raw_kw.rfind("]") + 1
+            if start_idx != -1 and end_idx != -1:
+                keywords = json.loads(raw_kw[start_idx:end_idx])[:3]
+        else:
+            print("Groq API response:", res_json)
+    except Exception as e:
+        print("Groq keyword fallback used:", e)
 
 print("B-Roll Keywords:", keywords)
 
-# 3. Download Portrait HD B-Roll Clips from Pexels
+# 3. Download HD B-Roll Clips from Pixabay
 broll_files = []
-for idx, kw in enumerate(keywords):
-    try:
-        px_res = requests.get(
-            "https://api.pexels.com/videos/search",
-            headers={"Authorization": pexels_key},
-            params={"query": kw, "orientation": "portrait", "per_page": 2},
-            timeout=15
-        )
-        videos = px_res.json().get("videos", [])
-        if videos:
-            # Pick HD mp4 link
-            v_files = videos[0].get("video_files", [])
-            mp4_links = [vf["link"] for vf in v_files if vf.get("file_type") == "video/mp4" and vf.get("width", 0) >= 720]
-            dl_link = mp4_links[0] if mp4_links else v_files[0]["link"]
-            b_path = f"br_{idx}.mp4"
-            vr = requests.get(dl_link, stream=True)
-            with open(b_path, "wb") as bf:
-                for chunk in vr.iter_content(chunk_size=8192):
-                    bf.write(chunk)
-            broll_files.append(b_path)
-    except Exception as e:
-        print(f"Pexels skip {kw}:", e)
+if pixabay_key:
+    for idx, kw in enumerate(keywords):
+        try:
+            px_res = requests.get(
+                "https://pixabay.com/api/videos/",
+                params={"key": pixabay_key, "q": kw, "per_page": 3},
+                timeout=15
+            )
+            hits = px_res.json().get("hits", [])
+            if hits:
+                dl_link = hits[0]["videos"]["medium"]["url"]
+                b_path = f"br_{idx}.mp4"
+                vr = requests.get(dl_link, stream=True)
+                with open(b_path, "wb") as bf:
+                    for chunk in vr.iter_content(chunk_size=8192):
+                        bf.write(chunk)
+                broll_files.append(b_path)
+        except Exception as e:
+            print(f"Pixabay skip {kw}:", e)
 
-# 4. Overlay B-Roll Clips at Smart Intervals (if video >= 12s and B-rolls exist)
+# 4. Overlay B-Roll Clips at Smart Intervals (if video >= 10s and B-rolls exist)
 working_video = raw_file
 if len(broll_files) > 0 and duration >= 10:
     print("3. Overlaying B-roll clips with FFmpeg...")
@@ -92,7 +98,6 @@ if len(broll_files) > 0 and duration >= 10:
     filter_parts = ["[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[base]"]
     last_label = "base"
 
-    # Place 3.5-second B-roll overlays spaced across the video
     interval = duration / (len(broll_files) + 1)
     for i, bf in enumerate(broll_files):
         start_t = round(interval * (i + 1) - 1.5, 2)
@@ -117,10 +122,10 @@ if len(broll_files) > 0 and duration >= 10:
     subprocess.run(broll_cmd, check=True)
     working_video = broll_composed
 
-# 5. Generate AI Subtitles via Faster-Whisper
+# 5. Generate AI Subtitles from clean WAV via Faster-Whisper
 print("4. Generating AI captions...")
 model = WhisperModel("base", device="cpu", compute_type="int8")
-segments, _ = model.transcribe(raw_file, beam_size=5)
+segments, _ = model.transcribe(wav_file, beam_size=5)
 
 def fmt_time(sec):
     h = int(sec // 3600)
