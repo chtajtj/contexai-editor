@@ -1,4 +1,5 @@
-import os, json, subprocess, requests
+import os, json, wave, subprocess, requests
+import numpy as np
 from faster_whisper import WhisperModel
 
 post_id = os.environ["POST_ID"]
@@ -25,10 +26,10 @@ with open(raw_file, "wb") as f:
     for chunk in r.iter_content(chunk_size=8192):
         f.write(chunk)
 
-# Extract clean 16kHz WAV audio via FFmpeg (fixes PyAV metadata_errors bug)
+# Extract clean 16kHz mono WAV via FFmpeg
 subprocess.run(["ffmpeg", "-y", "-i", raw_file, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", wav_file], check=True)
 
-# Get video duration using ffprobe
+# Get video duration
 dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", raw_file]
 duration = float(subprocess.check_output(dur_cmd).decode().strip())
 print(f"Video duration: {duration:.2f}s")
@@ -58,8 +59,6 @@ if groq_key:
             end_idx = raw_kw.rfind("]") + 1
             if start_idx != -1 and end_idx != -1:
                 keywords = json.loads(raw_kw[start_idx:end_idx])[:3]
-        else:
-            print("Groq API response:", res_json)
     except Exception as e:
         print("Groq keyword fallback used:", e)
 
@@ -87,7 +86,7 @@ if pixabay_key:
         except Exception as e:
             print(f"Pixabay skip {kw}:", e)
 
-# 4. Overlay B-Roll Clips at Smart Intervals (if video >= 10s and B-rolls exist)
+# 4. Overlay B-Roll Clips at Smart Intervals
 working_video = raw_file
 if len(broll_files) > 0 and duration >= 10:
     print("3. Overlaying B-roll clips with FFmpeg...")
@@ -122,10 +121,14 @@ if len(broll_files) > 0 and duration >= 10:
     subprocess.run(broll_cmd, check=True)
     working_video = broll_composed
 
-# 5. Generate AI Subtitles from clean WAV via Faster-Whisper
+# 5. Load WAV directly as NumPy array (100% bypasses PyAV metadata_errors bug)
 print("4. Generating AI captions...")
+with wave.open(wav_file, "rb") as wf:
+    frames = wf.readframes(wf.getnframes())
+    audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
 model = WhisperModel("base", device="cpu", compute_type="int8")
-segments, _ = model.transcribe(wav_file, beam_size=5)
+segments, _ = model.transcribe(audio_np, beam_size=5)
 
 def fmt_time(sec):
     h = int(sec // 3600)
@@ -151,7 +154,7 @@ final_cmd = [
 ]
 subprocess.run(final_cmd, check=True)
 
-# 7. Upload Edited Video to GitHub Releases (Free Permanent CDN)
+# 7. Upload Edited Video to GitHub Releases
 print("6. Uploading final video to GitHub Releases...")
 headers = {"Authorization": f"token {gh_token}", "Accept": "application/vnd.github.v3+json"}
 rel_res = requests.post(
