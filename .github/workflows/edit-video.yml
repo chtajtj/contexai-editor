@@ -16,18 +16,19 @@ jobs:
       - name: Install Python, FFmpeg & Fonts
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
-          pip install faster-whisper requests
+          pip install faster-whisper requests numpy
 
       - name: Run AI Video & B-Roll Editor
         env:
           POST_ID: ${{ github.event.client_payload.post_id }}
           TOPIC: ${{ github.event.client_payload.topic }}
           SCRIPT_TEXT: ${{ github.event.client_payload.script }}
+          VIDEO_FORMAT: ${{ github.event.client_payload.video_format }}
           RAW_URL: ${{ github.event.client_payload.raw_video_url }}
           WP_CALLBACK: ${{ github.event.client_payload.callback_url }}
           WP_SECRET: ${{ github.event.client_payload.secret_key }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_NAME: ${{ github.repository }}
         run: python editor.py
