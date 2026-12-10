@@ -5,7 +5,7 @@ from faster_whisper import WhisperModel
 post_id = os.environ["POST_ID"]
 topic = os.environ.get("TOPIC", "Technology News")
 script_text = os.environ.get("SCRIPT_TEXT", topic)
-video_format = os.environ.get("VIDEO_FORMAT", "short").strip().lower()  # 'short' or 'long'
+video_format = os.environ.get("VIDEO_FORMAT", "short").strip().lower()
 raw_url = os.environ["RAW_URL"]
 wp_callback = os.environ["WP_CALLBACK"]
 wp_secret = os.environ["WP_SECRET"]
@@ -16,6 +16,7 @@ repo = os.environ["REPO_NAME"]
 
 is_long = (video_format == "long")
 W, H = (1920, 1080) if is_long else (1080, 1920)
+UA_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BrolfyAI-Editor/1.0"}
 
 raw_file = f"raw_{post_id}.mp4"
 wav_file = f"audio_{post_id}.wav"
@@ -24,8 +25,8 @@ broll_composed = f"broll_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
 
 # 1. Download Raw Video from WordPress
-print(f"1. Downloading raw video (Format: {video_format.upper()} {W}x{H})...")
-r = requests.get(raw_url, stream=True)
+print(f"1. Downloading raw video ({video_format.upper()} {W}x{H})...")
+r = requests.get(raw_url, headers=UA_HEADERS, stream=True)
 with open(raw_file, "wb") as f:
     for chunk in r.iter_content(chunk_size=8192):
         f.write(chunk)
@@ -38,9 +39,12 @@ dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", 
 duration = float(subprocess.check_output(dur_cmd).decode().strip())
 print(f"Video duration: {duration:.2f}s")
 
-# 2. Ask Groq AI for 3 Exact 2-Word B-Roll Search Queries
-print("2. Generating smart B-roll keywords via Groq...")
-keywords = ["artificial intelligence", "technology network", "digital future"]
+# Calculate how many B-roll clips to place (1 clip every ~12 seconds, minimum 3, max 6)
+num_clips = max(3, min(6, int(duration // 12)))
+
+# 2. Generate Smart 2-Word B-Roll Keywords via Groq AI
+print(f"2. Generating {num_clips} B-roll keywords...")
+keywords = ["artificial intelligence", "technology network", "digital screen", "data center", "future city", "smartphone tech"][:num_clips]
 if groq_key:
     try:
         groq_res = requests.post(
@@ -49,8 +53,8 @@ if groq_key:
             json={
                 "model": "llama-3.1-8b-instant",
                 "messages": [
-                    {"role": "system", "content": "Return ONLY a valid JSON array of 3 simple 2-word English stock video search queries matching the topic. Example: [\"computer code\", \"smartphone user\", \"data center\"]"},
-                    {"role": "user", "content": f"Topic: {topic}. Script: {script_text[:600]}"}
+                    {"role": "system", "content": f"Return ONLY a valid JSON array of {num_clips} simple 2-word English stock video search queries matching the topic. Example: [\"computer code\", \"power plant\", \"ai robot\"]"},
+                    {"role": "user", "content": f"Topic: {topic}. Script: {script_text[:800]}"}
                 ],
                 "temperature": 0.3
             },
@@ -59,78 +63,122 @@ if groq_key:
         res_json = groq_res.json()
         if "choices" in res_json:
             raw_kw = res_json["choices"][0]["message"]["content"].strip()
-            start_idx = raw_kw.find("[")
-            end_idx = raw_kw.rfind("]") + 1
-            if start_idx != -1 and end_idx != -1:
-                keywords = json.loads(raw_kw[start_idx:end_idx])[:3]
+            s_i, e_i = raw_kw.find("["), raw_kw.rfind("]") + 1
+            if s_i != -1 and e_i != -1:
+                parsed = json.loads(raw_kw[s_i:e_i])
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    keywords = parsed[:num_clips]
     except Exception as e:
         print("Groq keyword fallback used:", e)
 
 print("B-Roll Keywords:", keywords)
 
-# 3. Download HD B-Roll Clips from Pixabay
-broll_files = []
-if not pixabay_key:
-    print("WARNING: PIXABAY_API_KEY secret is empty!")
-else:
-    for idx, kw in enumerate(keywords):
-        try:
-            px_res = requests.get(
-                "https://pixabay.com/api/videos/",
-                params={"key": pixabay_key, "q": kw, "per_page": 3},
-                timeout=15
-            )
-            hits = px_res.json().get("hits", [])
-            if not hits:
-                # Fallback generic search if specific query returns 0 hits
-                px_res = requests.get(
+# 3. Download HD B-Roll Clips (Pixabay Primary + Wikimedia Free Fallback)
+def fetch_broll_clip(query, out_path):
+    # Try Pixabay first
+    if pixabay_key:
+        for q_try in [query, "technology"]:
+            try:
+                px = requests.get(
                     "https://pixabay.com/api/videos/",
-                    params={"key": pixabay_key, "q": "technology", "per_page": 3},
+                    headers=UA_HEADERS,
+                    params={"key": pixabay_key, "q": q_try, "per_page": 5},
                     timeout=15
                 )
-                hits = px_res.json().get("hits", [])
-            if hits:
-                vids = hits[0].get("videos", {})
-                dl_link = vids.get("medium", {}).get("url") or vids.get("small", {}).get("url")
-                if dl_link:
-                    b_path = f"br_{idx}.mp4"
-                    vr = requests.get(dl_link, stream=True)
-                    with open(b_path, "wb") as bf:
-                        for chunk in vr.iter_content(chunk_size=8192):
-                            bf.write(chunk)
-                    broll_files.append(b_path)
-                    print(f"Downloaded B-roll {idx+1}: {kw}")
-        except Exception as e:
-            print(f"Pixabay error for {kw}:", e)
+                if px.status_code == 200:
+                    hits = px.json().get("hits", [])
+                    if hits:
+                        vids = hits[0].get("videos", {})
+                        link = vids.get("medium", {}).get("url") or vids.get("small", {}).get("url")
+                        if link:
+                            vr = requests.get(link, headers=UA_HEADERS, stream=True, timeout=20)
+                            if vr.status_code == 200:
+                                with open(out_path, "wb") as bf:
+                                    for ch in vr.iter_content(chunk_size=8192):
+                                        bf.write(ch)
+                                if os.path.getsize(out_path) > 50000:
+                                    return True
+            except Exception as e:
+                print(f"Pixabay attempt failed ({q_try}):", e)
 
-# 4. Overlay B-Roll Clips (Long = Full Screen, Short = Top Half Screen)
-working_video = raw_file
-if len(broll_files) > 0 and duration >= 8:
-    print(f"3. Overlaying {len(broll_files)} B-roll clips ({'Full Screen' if is_long else 'Top Half Screen'})...")
+    # Fallback: Wikimedia Commons Free HD Video API (No API key needed)
+    try:
+        wm = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            headers=UA_HEADERS,
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"filetype:video {query}",
+                "gsrnamespace": 6,
+                "gsrlimit": 5,
+                "prop": "imageinfo",
+                "iiprop": "url|size",
+                "format": "json"
+            },
+            timeout=15
+        )
+        pages = wm.json().get("query", {}).get("pages", {})
+        for p in pages.values():
+            ii = p.get("imageinfo", [{}])[0]
+            v_url = ii.get("url", "")
+            if v_url.endswith((".webm", ".mp4")) and ii.get("size", 0) < 25000000:
+                vr = requests.get(v_url, headers=UA_HEADERS, stream=True, timeout=25)
+                if vr.status_code == 200:
+                    with open(out_path, "wb") as bf:
+                        for ch in vr.iter_content(chunk_size=8192):
+                            bf.write(ch)
+                    if os.path.getsize(out_path) > 50000:
+                        return True
+    except Exception as e:
+        print(f"Wikimedia fallback failed ({query}):", e)
+    return False
+
+broll_files = []
+for idx, kw in enumerate(keywords):
+    b_path = f"br_{idx}.mp4"
+    if fetch_broll_clip(kw, b_path):
+        broll_files.append(b_path)
+        print(f"Downloaded B-Roll {idx+1}: {kw}")
+
+# 4. Compose Video: Short = Top-Half Split-Screen B-Roll | Long = Full-Screen B-Roll
+if len(broll_files) > 0 and duration >= 6:
+    print(f"3. Applying {len(broll_files)} B-roll overlays ({'Full Screen' if is_long else 'Top-Half Split Screen'})...")
     inputs = ["-i", raw_file]
     for bf in broll_files:
         inputs.extend(["-stream_loop", "-1", "-i", bf])
 
-    # Fit main camera video without excessive zoom/crop
-    filter_parts = [
-        f"[0:v]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[base]"
-    ]
-    last_label = "base"
-
-    broll_w = W
-    broll_h = H if is_long else (H // 2)  # Long = 1920x1080 full, Short = 1080x960 top half
-
-    interval = duration / (len(broll_files) + 1)
-    for i, bf in enumerate(broll_files):
-        start_t = round(max(1.5, interval * (i + 1) - 1.5), 2)
-        end_t = round(min(duration - 0.5, start_t + 3.5), 2)
-        if end_t > start_t + 0.5:
-            v_in = f"[{i+1}:v]"
-            v_scaled = f"[br{i}]"
-            v_out = f"[tmp{i}]"
-            filter_parts.append(f"{v_in}scale={broll_w}:{broll_h}:force_original_aspect_ratio=increase,crop={broll_w}:{broll_h},setsar=1{v_scaled}")
-            filter_parts.append(f"[{last_label}]{v_scaled}overlay=0:0:enable='between(t,{start_t},{end_t})'{v_out}")
-            last_label = f"tmp{i}"
+    if is_long:
+        filter_parts = [
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[base]"
+        ]
+        last_label = "base"
+        interval = duration / (len(broll_files) + 1)
+        for i, bf in enumerate(broll_files):
+            start_t = round(max(1.5, interval * (i + 1) - 1.8), 2)
+            end_t = round(min(duration - 0.5, start_t + 3.8), 2)
+            if end_t > start_t + 0.5:
+                filter_parts.append(f"[{i+1}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[br{i}]")
+                filter_parts.append(f"[{last_label}][br{i}]overlay=0:0:enable='between(t,{start_t},{end_t})'[tmp{i}]")
+                last_label = f"tmp{i}"
+    else:
+        # Short/Reel: Split camera into full-screen base + bottom-half framed speaker during B-roll
+        half_h = H // 2  # 960px
+        filter_parts = [
+            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,split=2[base][cam_src]",
+            f"[cam_src]crop={W}:{half_h}:0:{H//4}[cam_bot]"
+        ]
+        last_label = "base"
+        interval = duration / (len(broll_files) + 1)
+        for i, bf in enumerate(broll_files):
+            start_t = round(max(1.5, interval * (i + 1) - 1.8), 2)
+            end_t = round(min(duration - 0.5, start_t + 3.8), 2)
+            if end_t > start_t + 0.5:
+                # Place speaker in bottom half (y=960) and B-roll in top half (y=0)
+                filter_parts.append(f"[{last_label}][cam_bot]overlay=0:{half_h}:enable='between(t,{start_t},{end_t})'[spk{i}]")
+                filter_parts.append(f"[{i+1}:v]scale={W}:{half_h}:force_original_aspect_ratio=increase,crop={W}:{half_h},setsar=1[br{i}]")
+                filter_parts.append(f"[spk{i}][br{i}]overlay=0:0:enable='between(t,{start_t},{end_t})'[tmp{i}]")
+                last_label = f"tmp{i}"
 
     filter_complex = ";".join(filter_parts)
     broll_cmd = [
@@ -144,24 +192,23 @@ if len(broll_files) > 0 and duration >= 8:
     subprocess.run(broll_cmd, check=True)
     working_video = broll_composed
 else:
-    # Still standardize orientation/padding even if video < 8s
     std_cmd = [
         "ffmpeg", "-y", "-i", raw_file,
-        "-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1",
+        "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1",
         "-c:v", "libx264", "-preset", "fast", "-crf", "23",
         "-c:a", "aac", broll_composed
     ]
     subprocess.run(std_cmd, check=True)
     working_video = broll_composed
 
-# 5. Load WAV directly as NumPy array (bypasses PyAV bug)
-print("4. Generating AI captions...")
+# 5. Generate Short 3-Word AI Subtitles (Never covers face)
+print("4. Generating 3-word AI captions...")
 with wave.open(wav_file, "rb") as wf:
     frames = wf.readframes(wf.getnframes())
     audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
 model = WhisperModel("base", device="cpu", compute_type="int8")
-segments, _ = model.transcribe(audio_np, beam_size=5)
+segments, _ = model.transcribe(audio_np, beam_size=5, word_timestamps=True)
 
 def fmt_time(sec):
     h = int(sec // 3600)
@@ -170,14 +217,33 @@ def fmt_time(sec):
     ms = int((sec - int(sec)) * 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
-with open(srt_file, "w", encoding="utf-8") as srt:
-    for i, seg in enumerate(segments, start=1):
-        srt.write(f"{i}\n{fmt_time(seg.start)} --> {fmt_time(seg.end)}\n{seg.text.strip().upper()}\n\n")
+caption_chunks = []
+for seg in segments:
+    words = getattr(seg, "words", None) or []
+    if len(words) > 0:
+        for i in range(0, len(words), 3):
+            group = words[i:i+3]
+            txt = " ".join(w.word.strip() for w in group).strip().upper()
+            if txt:
+                caption_chunks.append((group[0].start, group[-1].end, txt))
+    else:
+        raw_words = seg.text.strip().split()
+        if raw_words:
+            step = (seg.end - seg.start) / max(1, (len(raw_words) + 2) // 3)
+            for idx, i in enumerate(range(0, len(raw_words), 3)):
+                txt = " ".join(raw_words[i:i+3]).upper()
+                st = seg.start + idx * step
+                en = min(seg.end, st + step)
+                caption_chunks.append((st, en, txt))
 
-# 6. Burn Captions + Loudness Boost
+with open(srt_file, "w", encoding="utf-8") as srt:
+    for i, (st, en, txt) in enumerate(caption_chunks, start=1):
+        srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
+
+# 6. Burn Clean Captions + Loudness Boost
 print("5. Burning captions & exporting final MP4...")
-font_size = 16 if is_long else 14
-margin_v = 35 if is_long else 60
+font_size = 13 if is_long else 11
+margin_v = 35 if is_long else 75
 style = f"FontName=DejaVu Sans,FontSize={font_size},Bold=1,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=2,Alignment=2,MarginV={margin_v}"
 
 final_cmd = [
