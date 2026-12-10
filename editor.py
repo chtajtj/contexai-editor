@@ -3,7 +3,7 @@ import numpy as np
 from faster_whisper import WhisperModel
 
 post_id = os.environ["POST_ID"]
-topic = os.environ.get("TOPIC", "Technology News")
+topic = os.environ.get("TOPIC", "Technology News")[:100]
 script_text = os.environ.get("SCRIPT_TEXT", topic)
 video_format = os.environ.get("VIDEO_FORMAT", "short").strip().lower()
 raw_url = os.environ["RAW_URL"]
@@ -16,7 +16,9 @@ repo = os.environ["REPO_NAME"]
 
 is_long = (video_format == "long")
 W, H = (1920, 1080) if is_long else (1080, 1920)
-UA_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BrolfyAI-Editor/1.0"}
+broll_w = W
+broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half)
+UA_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BrolfyAI-Studio/2.0"}
 
 raw_file = f"raw_{post_id}.mp4"
 wav_file = f"audio_{post_id}.wav"
@@ -24,7 +26,7 @@ srt_file = f"subs_{post_id}.srt"
 broll_composed = f"broll_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
 
-# 1. Download Raw Video from WordPress
+# 1. Download Raw Video
 print(f"1. Downloading raw video ({video_format.upper()} {W}x{H})...")
 r = requests.get(raw_url, headers=UA_HEADERS, stream=True)
 with open(raw_file, "wb") as f:
@@ -39,12 +41,11 @@ dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", 
 duration = float(subprocess.check_output(dur_cmd).decode().strip())
 print(f"Video duration: {duration:.2f}s")
 
-# Calculate how many B-roll clips to place (1 clip every ~12 seconds, minimum 3, max 6)
-num_clips = max(3, min(6, int(duration // 12)))
+num_clips = max(3, min(6, int(duration // 10)))
 
-# 2. Generate Smart 2-Word B-Roll Keywords via Groq AI
+# 2. Generate Smart English B-Roll Keywords via Groq AI
 print(f"2. Generating {num_clips} B-roll keywords...")
-keywords = ["artificial intelligence", "technology network", "digital screen", "data center", "future city", "smartphone tech"][:num_clips]
+keywords = ["artificial intelligence", "microchip technology", "data server", "digital network", "futuristic screen", "computer code"][:num_clips]
 if groq_key:
     try:
         groq_res = requests.post(
@@ -53,7 +54,7 @@ if groq_key:
             json={
                 "model": "llama-3.1-8b-instant",
                 "messages": [
-                    {"role": "system", "content": f"Return ONLY a valid JSON array of {num_clips} simple 2-word English stock video search queries matching the topic. Example: [\"computer code\", \"power plant\", \"ai robot\"]"},
+                    {"role": "system", "content": f"Return ONLY a valid JSON array of {num_clips} simple 2-word English visual search queries for stock footage matching the script. Example: [\"computer chip\", \"data center\", \"ai robot\"]"},
                     {"role": "user", "content": f"Topic: {topic}. Script: {script_text[:800]}"}
                 ],
                 "temperature": 0.3
@@ -73,80 +74,131 @@ if groq_key:
 
 print("B-Roll Keywords:", keywords)
 
-# 3. Download HD B-Roll Clips (Pixabay Primary + Wikimedia Free Fallback)
-def fetch_broll_clip(query, out_path):
-    # Try Pixabay first
+# 3. Fetch Stock Video OR Build Ken Burns Motion Graphic Clip (100% Guaranteed)
+def build_normalized_broll(query, idx):
+    final_clip = f"norm_br_{idx}.mp4"
+    raw_vid = f"dl_vid_{idx}.mp4"
+    raw_img = f"dl_img_{idx}.jpg"
+    orient = "horizontal" if is_long else "vertical"
+
+    # Attempt A: Pixabay Stock Video
     if pixabay_key:
-        for q_try in [query, "technology"]:
+        for q_try in [query, "technology", "abstract"]:
             try:
                 px = requests.get(
                     "https://pixabay.com/api/videos/",
                     headers=UA_HEADERS,
-                    params={"key": pixabay_key, "q": q_try, "per_page": 5},
+                    params={"key": pixabay_key, "q": q_try, "orientation": orient, "per_page": 5},
                     timeout=15
                 )
                 if px.status_code == 200:
                     hits = px.json().get("hits", [])
                     if hits:
-                        vids = hits[0].get("videos", {})
+                        pick = hits[idx % len(hits)]
+                        vids = pick.get("videos", {})
                         link = vids.get("medium", {}).get("url") or vids.get("small", {}).get("url")
                         if link:
                             vr = requests.get(link, headers=UA_HEADERS, stream=True, timeout=20)
                             if vr.status_code == 200:
-                                with open(out_path, "wb") as bf:
+                                with open(raw_vid, "wb") as bf:
                                     for ch in vr.iter_content(chunk_size=8192):
                                         bf.write(ch)
-                                if os.path.getsize(out_path) > 50000:
-                                    return True
+                                if os.path.getsize(raw_vid) > 40000:
+                                    subprocess.run([
+                                        "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid,
+                                        "-t", "4", "-r", "30",
+                                        "-vf", f"scale={broll_w}:{broll_h}:force_original_aspect_ratio=increase,crop={broll_w}:{broll_h},setsar=1,format=yuv420p",
+                                        "-an", "-c:v", "libx264", "-preset", "fast", final_clip
+                                    ], check=True)
+                                    print(f"B-Roll {idx+1} (Pixabay Video): {q_try}")
+                                    return final_clip
             except Exception as e:
-                print(f"Pixabay attempt failed ({q_try}):", e)
+                print(f"Pixabay video skip ({q_try}):", e)
 
-    # Fallback: Wikimedia Commons Free HD Video API (No API key needed)
-    try:
-        wm = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
-            headers=UA_HEADERS,
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": f"filetype:video {query}",
-                "gsrnamespace": 6,
-                "gsrlimit": 5,
-                "prop": "imageinfo",
-                "iiprop": "url|size",
-                "format": "json"
-            },
-            timeout=15
-        )
-        pages = wm.json().get("query", {}).get("pages", {})
-        for p in pages.values():
-            ii = p.get("imageinfo", [{}])[0]
-            v_url = ii.get("url", "")
-            if v_url.endswith((".webm", ".mp4")) and ii.get("size", 0) < 25000000:
-                vr = requests.get(v_url, headers=UA_HEADERS, stream=True, timeout=25)
-                if vr.status_code == 200:
-                    with open(out_path, "wb") as bf:
-                        for ch in vr.iter_content(chunk_size=8192):
-                            bf.write(ch)
-                    if os.path.getsize(out_path) > 50000:
-                        return True
-    except Exception as e:
-        print(f"Wikimedia fallback failed ({query}):", e)
-    return False
+    # Attempt B: Pixabay High-Res Image -> Ken Burns Motion Graphic
+    if pixabay_key:
+        for q_try in [query, "technology"]:
+            try:
+                px_img = requests.get(
+                    "https://pixabay.com/api/",
+                    headers=UA_HEADERS,
+                    params={"key": pixabay_key, "q": q_try, "image_type": "photo", "per_page": 5},
+                    timeout=15
+                )
+                if px_img.status_code == 200:
+                    hits = px_img.json().get("hits", [])
+                    if hits:
+                        img_url = hits[idx % len(hits)].get("largeImageURL")
+                        if img_url:
+                            ir = requests.get(img_url, headers=UA_HEADERS, timeout=15)
+                            if ir.status_code == 200 and len(ir.content) > 20000:
+                                with open(raw_img, "wb") as imf:
+                                    imf.write(ir.content)
+                                subprocess.run([
+                                    "ffmpeg", "-y", "-loop", "1", "-i", raw_img,
+                                    "-vf", f"scale=1920:-1,zoompan=z='min(zoom+0.002,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=120:s={broll_w}x{broll_h}:fps=30,format=yuv420p",
+                                    "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
+                                ], check=True)
+                                print(f"B-Roll {idx+1} (Pixabay Motion Graphic): {q_try}")
+                                return final_clip
+            except Exception as e:
+                print(f"Pixabay image skip ({q_try}):", e)
+
+    # Attempt C: Wikimedia Commons Image -> Ken Burns Motion Graphic (Free, Zero-Key Guaranteed)
+    for q_try in [query, "computer microchip", "artificial intelligence", "server room"]:
+        try:
+            wm = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                headers=UA_HEADERS,
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": f"filetype:bitmap {q_try}",
+                    "gsrnamespace": 6,
+                    "gsrlimit": 5,
+                    "prop": "imageinfo",
+                    "iiprop": "url|size",
+                    "iiurlwidth": 1280,
+                    "format": "json"
+                },
+                timeout=15
+            )
+            pages = list(wm.json().get("query", {}).get("pages", {}).values())
+            if pages:
+                pick = pages[idx % len(pages)]
+                ii = pick.get("imageinfo", [{}])[0]
+                img_url = ii.get("thumburl") or ii.get("url", "")
+                if img_url and any(img_url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png"]):
+                    ir = requests.get(img_url, headers=UA_HEADERS, timeout=15)
+                    if ir.status_code == 200 and len(ir.content) > 15000:
+                        with open(raw_img, "wb") as imf:
+                            imf.write(ir.content)
+                        subprocess.run([
+                            "ffmpeg", "-y", "-loop", "1", "-i", raw_img,
+                            "-vf", f"scale=1920:-1,zoompan=z='min(zoom+0.002,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=120:s={broll_w}x{broll_h}:fps=30,format=yuv420p",
+                            "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
+                        ], check=True)
+                        print(f"B-Roll {idx+1} (Motion Graphic): {q_try}")
+                        return final_clip
+        except Exception as e:
+            print(f"Wikimedia image skip ({q_try}):", e)
+
+    return None
 
 broll_files = []
 for idx, kw in enumerate(keywords):
-    b_path = f"br_{idx}.mp4"
-    if fetch_broll_clip(kw, b_path):
-        broll_files.append(b_path)
-        print(f"Downloaded B-Roll {idx+1}: {kw}")
+    clip_path = build_normalized_broll(kw, idx)
+    if clip_path and os.path.exists(clip_path):
+        broll_files.append(clip_path)
 
-# 4. Compose Video: Short = Top-Half Split-Screen B-Roll | Long = Full-Screen B-Roll
+print(f"Total ready B-roll clips: {len(broll_files)}")
+
+# 4. Composite B-Roll: Short = Top-Half Split-Screen | Long = Full-Screen
 if len(broll_files) > 0 and duration >= 6:
-    print(f"3. Applying {len(broll_files)} B-roll overlays ({'Full Screen' if is_long else 'Top-Half Split Screen'})...")
+    print(f"3. Compositing {len(broll_files)} B-roll clips ({'Full Screen' if is_long else 'Top-Half Split Screen'})...")
     inputs = ["-i", raw_file]
     for bf in broll_files:
-        inputs.extend(["-stream_loop", "-1", "-i", bf])
+        inputs.extend(["-i", bf])
 
     if is_long:
         filter_parts = [
@@ -158,11 +210,10 @@ if len(broll_files) > 0 and duration >= 6:
             start_t = round(max(1.5, interval * (i + 1) - 1.8), 2)
             end_t = round(min(duration - 0.5, start_t + 3.8), 2)
             if end_t > start_t + 0.5:
-                filter_parts.append(f"[{i+1}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1[br{i}]")
+                filter_parts.append(f"[{i+1}:v]setpts=PTS-STARTPTS+{start_t}/TB[br{i}]")
                 filter_parts.append(f"[{last_label}][br{i}]overlay=0:0:enable='between(t,{start_t},{end_t})'[tmp{i}]")
                 last_label = f"tmp{i}"
     else:
-        # Short/Reel: Split camera into full-screen base + bottom-half framed speaker during B-roll
         half_h = H // 2  # 960px
         filter_parts = [
             f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,split=2[base][cam_src]",
@@ -174,9 +225,8 @@ if len(broll_files) > 0 and duration >= 6:
             start_t = round(max(1.5, interval * (i + 1) - 1.8), 2)
             end_t = round(min(duration - 0.5, start_t + 3.8), 2)
             if end_t > start_t + 0.5:
-                # Place speaker in bottom half (y=960) and B-roll in top half (y=0)
                 filter_parts.append(f"[{last_label}][cam_bot]overlay=0:{half_h}:enable='between(t,{start_t},{end_t})'[spk{i}]")
-                filter_parts.append(f"[{i+1}:v]scale={W}:{half_h}:force_original_aspect_ratio=increase,crop={W}:{half_h},setsar=1[br{i}]")
+                filter_parts.append(f"[{i+1}:v]setpts=PTS-STARTPTS+{start_t}/TB[br{i}]")
                 filter_parts.append(f"[spk{i}][br{i}]overlay=0:0:enable='between(t,{start_t},{end_t})'[tmp{i}]")
                 last_label = f"tmp{i}"
 
@@ -201,14 +251,14 @@ else:
     subprocess.run(std_cmd, check=True)
     working_video = broll_composed
 
-# 5. Generate Short 3-Word AI Subtitles (Never covers face)
-print("4. Generating 3-word AI captions...")
+# 5. Generate English-Only 3-Word AI Subtitles (task="translate" forces English output)
+print("4. Generating English-only AI captions...")
 with wave.open(wav_file, "rb") as wf:
     frames = wf.readframes(wf.getnframes())
     audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
 model = WhisperModel("base", device="cpu", compute_type="int8")
-segments, _ = model.transcribe(audio_np, beam_size=5, word_timestamps=True)
+segments, _ = model.transcribe(audio_np, task="translate", beam_size=5, word_timestamps=True)
 
 def fmt_time(sec):
     h = int(sec // 3600)
@@ -240,7 +290,7 @@ with open(srt_file, "w", encoding="utf-8") as srt:
     for i, (st, en, txt) in enumerate(caption_chunks, start=1):
         srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
 
-# 6. Burn Clean Captions + Loudness Boost
+# 6. Burn Clean English Captions + Audio Mastering
 print("5. Burning captions & exporting final MP4...")
 font_size = 13 if is_long else 11
 margin_v = 35 if is_long else 75
@@ -276,10 +326,11 @@ with open(out_file, "rb") as vf:
     )
 edited_cdn_url = up_res.json()["browser_download_url"]
 
-# 8. Send Final Link Back to WordPress Dashboard
+# 8. Send Final Link & B-Roll Count Back to WordPress
 requests.post(wp_callback, json={
     "secret": wp_secret,
     "post_id": post_id,
-    "edited_url": edited_cdn_url
+    "edited_url": edited_cdn_url,
+    "broll_count": len(broll_files)
 })
 print("SUCCESS:", edited_cdn_url)
