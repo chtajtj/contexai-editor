@@ -1,4 +1,4 @@
-import os, json, wave, subprocess, requests
+import os, re, json, wave, subprocess, requests
 import numpy as np
 from faster_whisper import WhisperModel
 
@@ -18,7 +18,12 @@ is_long = (video_format == "long")
 W, H = (1920, 1080) if is_long else (1080, 1920)
 broll_w = W
 broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half)
-UA_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BrolfyAI-Studio/2.0"}
+
+# Compliant User-Agent so Wikimedia & Pixabay do not block requests
+API_HEADERS = {
+    "User-Agent": "BrolfyAIStudio/2.0 (https://brolfyai.site; admin@brolfyai.site)",
+    "Accept": "application/json"
+}
 
 raw_file = f"raw_{post_id}.mp4"
 wav_file = f"audio_{post_id}.wav"
@@ -28,7 +33,7 @@ out_file = f"edited_{post_id}.mp4"
 
 # 1. Download Raw Video
 print(f"1. Downloading raw video ({video_format.upper()} {W}x{H})...")
-r = requests.get(raw_url, headers=UA_HEADERS, stream=True)
+r = requests.get(raw_url, headers=API_HEADERS, stream=True)
 with open(raw_file, "wb") as f:
     for chunk in r.iter_content(chunk_size=8192):
         f.write(chunk)
@@ -74,23 +79,23 @@ if groq_key:
 
 print("B-Roll Keywords:", keywords)
 
-# 3. Fetch Stock Video OR Build Ken Burns Motion Graphic Clip (100% Guaranteed)
+# 3. Fetch Stock Video OR Motion Graphic Clip (4-Layer Guaranteed Pipeline)
 def build_normalized_broll(query, idx):
     final_clip = f"norm_br_{idx}.mp4"
     raw_vid = f"dl_vid_{idx}.mp4"
     raw_img = f"dl_img_{idx}.jpg"
-    orient = "horizontal" if is_long else "vertical"
 
-    # Attempt A: Pixabay Stock Video
+    # Attempt A: Pixabay Stock Video (without strict orientation filter so hits never return 0)
     if pixabay_key:
         for q_try in [query, "technology", "abstract"]:
             try:
                 px = requests.get(
                     "https://pixabay.com/api/videos/",
-                    headers=UA_HEADERS,
-                    params={"key": pixabay_key, "q": q_try, "orientation": orient, "per_page": 5},
+                    headers=API_HEADERS,
+                    params={"key": pixabay_key, "q": q_try, "per_page": 6},
                     timeout=15
                 )
+                print(f"Pixabay video status ({q_try}): {px.status_code}")
                 if px.status_code == 200:
                     hits = px.json().get("hits", [])
                     if hits:
@@ -98,7 +103,7 @@ def build_normalized_broll(query, idx):
                         vids = pick.get("videos", {})
                         link = vids.get("medium", {}).get("url") or vids.get("small", {}).get("url")
                         if link:
-                            vr = requests.get(link, headers=UA_HEADERS, stream=True, timeout=20)
+                            vr = requests.get(link, headers=API_HEADERS, stream=True, timeout=20)
                             if vr.status_code == 200:
                                 with open(raw_vid, "wb") as bf:
                                     for ch in vr.iter_content(chunk_size=8192):
@@ -114,6 +119,8 @@ def build_normalized_broll(query, idx):
                                     return final_clip
             except Exception as e:
                 print(f"Pixabay video skip ({q_try}):", e)
+    else:
+        print("PIXABAY_API_KEY is empty in GitHub Secrets.")
 
     # Attempt B: Pixabay High-Res Image -> Ken Burns Motion Graphic
     if pixabay_key:
@@ -121,8 +128,8 @@ def build_normalized_broll(query, idx):
             try:
                 px_img = requests.get(
                     "https://pixabay.com/api/",
-                    headers=UA_HEADERS,
-                    params={"key": pixabay_key, "q": q_try, "image_type": "photo", "per_page": 5},
+                    headers=API_HEADERS,
+                    params={"key": pixabay_key, "q": q_try, "image_type": "photo", "per_page": 6},
                     timeout=15
                 )
                 if px_img.status_code == 200:
@@ -130,7 +137,7 @@ def build_normalized_broll(query, idx):
                     if hits:
                         img_url = hits[idx % len(hits)].get("largeImageURL")
                         if img_url:
-                            ir = requests.get(img_url, headers=UA_HEADERS, timeout=15)
+                            ir = requests.get(img_url, headers=API_HEADERS, timeout=15)
                             if ir.status_code == 200 and len(ir.content) > 20000:
                                 with open(raw_img, "wb") as imf:
                                     imf.write(ir.content)
@@ -144,18 +151,18 @@ def build_normalized_broll(query, idx):
             except Exception as e:
                 print(f"Pixabay image skip ({q_try}):", e)
 
-    # Attempt C: Wikimedia Commons Image -> Ken Burns Motion Graphic (Free, Zero-Key Guaranteed)
-    for q_try in [query, "computer microchip", "artificial intelligence", "server room"]:
+    # Attempt C: Wikimedia Commons Image -> Ken Burns Motion Graphic (Compliant User-Agent)
+    for q_try in [query, "computer processor", "artificial intelligence", "data center"]:
         try:
             wm = requests.get(
                 "https://commons.wikimedia.org/w/api.php",
-                headers=UA_HEADERS,
+                headers=API_HEADERS,
                 params={
                     "action": "query",
                     "generator": "search",
                     "gsrsearch": f"filetype:bitmap {q_try}",
                     "gsrnamespace": 6,
-                    "gsrlimit": 5,
+                    "gsrlimit": 6,
                     "prop": "imageinfo",
                     "iiprop": "url|size",
                     "iiurlwidth": 1280,
@@ -163,27 +170,48 @@ def build_normalized_broll(query, idx):
                 },
                 timeout=15
             )
-            pages = list(wm.json().get("query", {}).get("pages", {}).values())
-            if pages:
-                pick = pages[idx % len(pages)]
-                ii = pick.get("imageinfo", [{}])[0]
-                img_url = ii.get("thumburl") or ii.get("url", "")
-                if img_url and any(img_url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png"]):
-                    ir = requests.get(img_url, headers=UA_HEADERS, timeout=15)
-                    if ir.status_code == 200 and len(ir.content) > 15000:
-                        with open(raw_img, "wb") as imf:
-                            imf.write(ir.content)
-                        subprocess.run([
-                            "ffmpeg", "-y", "-loop", "1", "-i", raw_img,
-                            "-vf", f"scale=1920:-1,zoompan=z='min(zoom+0.002,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=120:s={broll_w}x{broll_h}:fps=30,format=yuv420p",
-                            "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
-                        ], check=True)
-                        print(f"B-Roll {idx+1} (Motion Graphic): {q_try}")
-                        return final_clip
+            print(f"Wikimedia status ({q_try}): {wm.status_code}")
+            if wm.status_code == 200:
+                pages = list(wm.json().get("query", {}).get("pages", {}).values())
+                if pages:
+                    pick = pages[idx % len(pages)]
+                    ii = pick.get("imageinfo", [{}])[0]
+                    img_url = ii.get("thumburl") or ii.get("url", "")
+                    if img_url:
+                        ir = requests.get(img_url, headers=API_HEADERS, timeout=15)
+                        if ir.status_code == 200 and len(ir.content) > 15000:
+                            with open(raw_img, "wb") as imf:
+                                imf.write(ir.content)
+                            subprocess.run([
+                                "ffmpeg", "-y", "-loop", "1", "-i", raw_img,
+                                "-vf", f"scale=1920:-1,zoompan=z='min(zoom+0.002,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=120:s={broll_w}x{broll_h}:fps=30,format=yuv420p",
+                                "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
+                            ], check=True)
+                            print(f"B-Roll {idx+1} (Wikimedia Motion Graphic): {q_try}")
+                            return final_clip
         except Exception as e:
             print(f"Wikimedia image skip ({q_try}):", e)
 
-    return None
+    # Attempt D: Built-in Kinetic Motion-Graphic Title Card (Zero external dependency)
+    clean_label = re.sub(r"[^A-Za-z0-9 ]+", "", query).strip().upper()[:24] or "AI INSIGHT"
+    box_h = 160
+    box_y = (broll_h - box_h) // 2
+    font_sz = 52 if is_long else 44
+    vf_card = (
+        f"drawbox=x=60:y={box_y}:w={broll_w - 120}:h={box_h}:color=#1d4ed8@0.92:t=fill,"
+        f"drawbox=x=60:y={box_y}:w=14:h={box_h}:color=#38bdf8@1.0:t=fill,"
+        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"text='{clean_label}':fontcolor=white:fontsize={font_sz}:x=(w-text_w)/2:y=(h-text_h)/2,"
+        f"format=yuv420p"
+    )
+    subprocess.run([
+        "ffmpeg", "-y", "-f", "lavfi",
+        "-i", f"color=c=#0f172a:s={broll_w}x{broll_h}:d=4:r=30",
+        "-vf", vf_card,
+        "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
+    ], check=True)
+    print(f"B-Roll {idx+1} (Built-in Motion Card): {clean_label}")
+    return final_clip
 
 broll_files = []
 for idx, kw in enumerate(keywords):
