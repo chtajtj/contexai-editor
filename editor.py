@@ -20,11 +20,10 @@ broll_w = W
 broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half above head)
 
 API_HEADERS = {
-    "User-Agent": "BrolfyAIStudio/2.4 (https://brolfyai.site; admin@brolfyai.site)",
+    "User-Agent": "BrolfyAIStudio/2.5 (https://brolfyai.site; admin@brolfyai.site)",
     "Accept": "application/json"
 }
 
-# Ignore placeholder titles when user uploads a raw video directly without a script
 is_placeholder_title = topic.lower().startswith("uploaded video") or len(topic) < 4
 effective_topic = "" if is_placeholder_title else topic
 effective_script = "" if (script_text.lower().startswith("uploaded video") or len(script_text) < 25) else script_text
@@ -204,7 +203,7 @@ with open(srt_file, "w", encoding="utf-8") as srt:
     for i, (st, en, txt) in enumerate(caption_chunks, start=1):
         srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
 
-# 4. Extract Exact Topic-Matched Queries for Every Spoken Scene
+# 4. Extract Exact Stock Video Queries for Every Spoken Scene
 num_clips = max(4, min(6, int(duration // 8)))
 interval = duration / (num_clips + 0.5)
 scene_slots = []
@@ -226,11 +225,12 @@ for i in range(num_clips):
 def fallback_keywords_from_speech(text_sn, idx):
     stop = {"this", "that", "with", "from", "have", "what", "when", "where", "which", "their", "about", "there", "these", "those", "would", "could", "should", "into", "just", "like", "know", "your", "they", "them", "then", "than", "very", "more", "some", "also", "only", "even", "such", "make", "made", "does", "doing", "been", "being", "will", "here", "next", "word", "guess"}
     words = [w for w in re.findall(r"[A-Za-z]{4,}", text_sn) if w.lower() not in stop]
-    q = " ".join(words[:2]) if len(words) >= 2 else (words[0] if words else "artificial intelligence")
+    q2 = " ".join(words[:2]) if len(words) >= 2 else (words[0] if words else "technology")
+    q1 = words[0] if words else "technology"
     head = " ".join(words[:3]).upper() if words else "KEY INSIGHT"
-    return {"specific_query": q, "stock_query": q, "headline": head}
+    return {"video_2w": q2, "video_1w": q1, "entity": "", "headline": head}
 
-print(f"4. Extracting exact topic visuals for {num_clips} scenes...")
+print(f"4. Extracting stock video queries for {num_clips} scenes (PIXABAY_API_KEY set: {bool(pixabay_key)})...")
 scene_queries = [fallback_keywords_from_speech(s["spoken"], idx) for idx, s in enumerate(scene_slots)]
 
 if groq_key:
@@ -245,19 +245,20 @@ if groq_key:
                     {
                         "role": "system",
                         "content": (
-                            f"You are a documentary B-roll director analyzing {num_clips} scenes of a video.\n"
-                            f"Overall Video Topic: {effective_topic or 'Detect from transcript'}\n"
-                            f"Full Transcript Summary: {full_spoken_transcript[:600]}\n\n"
-                            "For EACH scene, read the exact words spoken in that scene and output a JSON array of objects with 3 fields:\n"
-                            "1) 'specific_query': The exact subject, brand, person, object, or topic being discussed in that scene (2-3 words, e.g. 'ChatGPT interface', 'Nvidia GPU', 'iPhone camera', 'Indian cricket', 'Bitcoin price').\n"
-                            "2) 'stock_query': A 2-word visual action/scene query that exists on stock footage sites and directly illustrates that exact topic (e.g. 'typing AI chat', 'microchip circuit', 'smartphone photography', 'cricket stadium', 'financial chart'). Do NOT default to generic servers/code unless the speaker is actually talking about servers or coding!\n"
-                            "3) 'headline': A punchy 2-3 word uppercase takeaway from that exact scene.\n"
-                            "CRITICAL: Never output 'train', 'skull', or 'globe'. Return ONLY a valid JSON array."
+                            f"You are a B-roll video editor choosing stock video clips for {num_clips} scenes.\n"
+                            f"Video Topic: {effective_topic or 'Infer from transcript'}\n"
+                            f"Full Transcript: {full_spoken_transcript[:600]}\n\n"
+                            "For EACH scene, read what is spoken and return a JSON array of objects with 4 fields:\n"
+                            "1) 'video_2w': A simple 2-word visual scene query that actually exists on stock video sites like Pixabay and matches the topic (e.g. 'computer microchip', 'pouring water', 'counting money', 'smartphone screen', 'robot hand', 'stock chart', 'factory robot').\n"
+                            "2) 'video_1w': A single concrete visual noun from that scene that guarantees stock video results (e.g. 'microchip', 'water', 'money', 'smartphone', 'robot', 'server', 'factory', 'brain').\n"
+                            "3) 'entity': ONLY if a specific famous brand, person, or landmark is named in that scene (e.g. 'Nvidia', 'TSMC', 'ChatGPT', 'ISRO'), put that exact 1-2 word proper noun; otherwise put \"\".\n"
+                            "4) 'headline': A punchy 2-3 word uppercase takeaway from that exact scene.\n"
+                            "CRITICAL: Never use 'train', 'skull', or 'globe'. Return ONLY a valid JSON array."
                         )
                     },
                     {"role": "user", "content": scenes_prompt}
                 ],
-                "temperature": 0.25
+                "temperature": 0.2
             },
             timeout=15
         )
@@ -270,22 +271,24 @@ if groq_key:
                 if isinstance(parsed, list):
                     for idx in range(min(num_clips, len(parsed))):
                         if isinstance(parsed[idx], dict):
-                            sq = str(parsed[idx].get("specific_query", "")).strip()
-                            stq = str(parsed[idx].get("stock_query", "")).strip()
+                            v2 = str(parsed[idx].get("video_2w", "")).strip()
+                            v1 = str(parsed[idx].get("video_1w", "")).strip()
+                            ent = str(parsed[idx].get("entity", "")).strip()
                             hd = str(parsed[idx].get("headline", "")).strip()
-                            if sq:
-                                scene_queries[idx]["specific_query"] = sq
-                            if stq:
-                                scene_queries[idx]["stock_query"] = stq
+                            if v2:
+                                scene_queries[idx]["video_2w"] = v2
+                            if v1:
+                                scene_queries[idx]["video_1w"] = v1
+                            scene_queries[idx]["entity"] = ent
                             if hd:
                                 scene_queries[idx]["headline"] = hd
     except Exception as e:
         print("Groq scene extraction fallback:", e)
 
 for idx, sq in enumerate(scene_queries):
-    print(f"  Scene {idx+1} ({scene_slots[idx]['start']}s-{scene_slots[idx]['end']}s): topic='{sq['specific_query']}' | stock='{sq['stock_query']}' | card='{sq['headline']}'")
+    print(f"  Scene {idx+1} ({scene_slots[idx]['start']}s-{scene_slots[idx]['end']}s): 2w='{sq['video_2w']}' | 1w='{sq['video_1w']}' | entity='{sq['entity']}' | card='{sq['headline']}'")
 
-# 5. Fetch Topic-Matched Visuals (Exact Topic Photo/Video First -> Stock Video -> Kinetic Card)
+# 5. Fetch Real Topic Stock Videos First (Pixabay 2w -> Pixabay 1w -> Strict Entity Photo -> Kinetic Card)
 BAD_WORDS = (
     "train", "railway", "locomotive", "viaduct", "steam", "station", "railroad",
     "globe", "earth", "planet", "space", "galaxy", "skull", "skeleton", "cyborg",
@@ -308,42 +311,49 @@ def try_pixabay_video(query, idx, out_mp4):
         px = requests.get(
             "https://pixabay.com/api/videos/",
             headers=API_HEADERS,
-            params={"key": pixabay_key, "q": query, "safesearch": "true", "per_page": 8},
+            params={"key": pixabay_key, "q": query, "safesearch": "true", "per_page": 10},
             timeout=15
         )
-        if px.status_code == 200:
-            hits = [
-                h for h in px.json().get("hits", [])
-                if not any(b in h.get("tags", "").lower() for b in BAD_WORDS)
-            ]
-            if hits:
-                pick = hits[idx % len(hits)]
-                vids = pick.get("videos", {})
-                link = vids.get("medium", {}).get("url") or vids.get("small", {}).get("url")
-                if link:
-                    vr = requests.get(link, headers=API_HEADERS, stream=True, timeout=20)
-                    if vr.status_code == 200:
-                        with open(raw_vid, "wb") as bf:
-                            for ch in vr.iter_content(chunk_size=8192):
-                                bf.write(ch)
-                        if os.path.getsize(raw_vid) > 40000:
-                            subprocess.run([
-                                "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid,
-                                "-t", "4", "-r", "30",
-                                "-vf", f"scale={broll_w}:{broll_h}:force_original_aspect_ratio=increase,crop={broll_w}:{broll_h},setsar=1,format=yuv420p",
-                                "-an", "-c:v", "libx264", "-preset", "fast", out_mp4
-                            ], check=True)
-                            return True
+        if px.status_code != 200:
+            print(f"  Pixabay video API status {px.status_code} for '{query}'")
+            return False
+        hits = [
+            h for h in px.json().get("hits", [])
+            if not any(b in h.get("tags", "").lower() for b in BAD_WORDS)
+        ]
+        if hits:
+            pick = hits[idx % len(hits)]
+            vids = pick.get("videos", {})
+            link = (
+                vids.get("medium", {}).get("url")
+                or vids.get("small", {}).get("url")
+                or vids.get("tiny", {}).get("url")
+                or vids.get("large", {}).get("url")
+            )
+            if link:
+                vr = requests.get(link, headers=API_HEADERS, stream=True, timeout=20)
+                if vr.status_code == 200:
+                    with open(raw_vid, "wb") as bf:
+                        for ch in vr.iter_content(chunk_size=8192):
+                            bf.write(ch)
+                    if os.path.getsize(raw_vid) > 40000:
+                        subprocess.run([
+                            "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid,
+                            "-t", "4", "-r", "30",
+                            "-vf", f"scale={broll_w}:{broll_h}:force_original_aspect_ratio=increase,crop={broll_w}:{broll_h},setsar=1,format=yuv420p",
+                            "-an", "-c:v", "libx264", "-preset", "fast", out_mp4
+                        ], check=True)
+                        return True
     except Exception as e:
         print(f"  Pixabay video skip ({query}):", e)
     return False
 
-def try_wikipedia_topic_photo(specific_query, idx, out_mp4):
-    if not specific_query:
+def try_wikipedia_strict_photo(entity_query, idx, out_mp4):
+    if not entity_query or len(entity_query) < 3:
         return False
     raw_img = f"dl_wp_{idx}.jpg"
-    query_tokens = [w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", specific_query)]
-    if not query_tokens:
+    tokens = [w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", entity_query)]
+    if not tokens:
         return False
     try:
         wp = requests.get(
@@ -352,8 +362,8 @@ def try_wikipedia_topic_photo(specific_query, idx, out_mp4):
             params={
                 "action": "query",
                 "generator": "search",
-                "gsrsearch": specific_query,
-                "gsrlimit": 6,
+                "gsrsearch": f"intitle:{entity_query}",
+                "gsrlimit": 5,
                 "prop": "pageimages",
                 "piprop": "thumbnail",
                 "pithumbsize": 1280,
@@ -363,12 +373,11 @@ def try_wikipedia_topic_photo(specific_query, idx, out_mp4):
         )
         if wp.status_code == 200:
             pages = list(wp.json().get("query", {}).get("pages", {}).values())
-            # Sort by search relevance index
             pages.sort(key=lambda x: x.get("index", 99))
             for p in pages:
                 p_title = p.get("title", "").lower()
-                # Ensure the Wikipedia page title actually matches at least one keyword from the spoken topic
-                if not any(tok in p_title for tok in query_tokens):
+                # Require ALL tokens of the named entity to appear in the Wikipedia title
+                if not all(tok in p_title for tok in tokens):
                     continue
                 thumb = p.get("thumbnail", {})
                 img_url = thumb.get("source", "")
@@ -386,10 +395,10 @@ def try_wikipedia_topic_photo(specific_query, idx, out_mp4):
                         with open(raw_img, "wb") as imf:
                             imf.write(ir.content)
                         make_ken_burns_from_image(raw_img, out_mp4)
-                        print(f"  -> Matched Wikipedia Topic Photo ({p.get('title')}) for '{specific_query}'")
+                        print(f"  -> Matched Wikipedia Strict Photo ({p.get('title')}) for '{entity_query}'")
                         return True
     except Exception as e:
-        print(f"  Wikipedia photo skip ({specific_query}):", e)
+        print(f"  Wikipedia photo skip ({entity_query}):", e)
     return False
 
 def try_pixabay_photo(query, idx, out_mp4):
@@ -423,32 +432,33 @@ def try_pixabay_photo(query, idx, out_mp4):
 
 def build_scene_broll(sq_obj, idx):
     final_clip = f"norm_br_{idx}.mp4"
-    spec_q = sq_obj["specific_query"]
-    stock_q = sq_obj["stock_query"]
+    v2 = sq_obj["video_2w"]
+    v1 = sq_obj["video_1w"]
+    ent = sq_obj["entity"]
     headline = sq_obj["headline"]
 
-    # 1. Try Pixabay Video with exact specific topic query
-    if try_pixabay_video(spec_q, idx, final_clip):
-        print(f"  -> Matched Pixabay Exact Video for '{spec_q}'")
+    # 1. Pixabay Stock Video (2-word visual query)
+    if try_pixabay_video(v2, idx, final_clip):
+        print(f"  -> Matched Pixabay Video (2w) for '{v2}'")
         return final_clip
 
-    # 2. Try Wikipedia Real Topic Photo (for brands, people, products, places, specific concepts)
-    if try_wikipedia_topic_photo(spec_q, idx, final_clip):
+    # 2. Pixabay Stock Video (1-word core subject noun — high hit rate for real video clips)
+    if v1.lower() != v2.lower() and try_pixabay_video(v1, idx, final_clip):
+        print(f"  -> Matched Pixabay Video (1w) for '{v1}'")
         return final_clip
 
-    # 3. Try Pixabay Video with scene-matched visual action query
-    if stock_q.lower() != spec_q.lower() and try_pixabay_video(stock_q, idx, final_clip):
-        print(f"  -> Matched Pixabay Visual Video for '{stock_q}'")
+    # 3. Wikipedia Strict Entity Photo (only when an exact proper noun like Nvidia/TSMC matches)
+    if try_wikipedia_strict_photo(ent, idx, final_clip):
         return final_clip
 
-    # 4. Try Pixabay Photo with scene-matched visual action query
-    if try_pixabay_photo(stock_q, idx, final_clip):
-        print(f"  -> Matched Pixabay Visual Photo for '{stock_q}'")
+    # 4. Pixabay Real Photo with Ken Burns Motion
+    if try_pixabay_photo(v2, idx, final_clip) or try_pixabay_photo(v1, idx, final_clip):
+        print(f"  -> Matched Pixabay Photo for '{v2}'")
         return final_clip
 
     # 5. Scene-Matched Kinetic Stat Card
     clean_head = re.sub(r"[^A-Za-z0-9 %₹$+-]+", "", headline).strip().upper()[:24] or "KEY INSIGHT"
-    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", spec_q).strip().upper()[:28]
+    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", v2).strip().upper()[:28]
     box_h = 210
     box_y = (broll_h - box_h) // 2
     head_sz = 54 if is_long else 46
