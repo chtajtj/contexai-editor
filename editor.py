@@ -4,7 +4,7 @@ from faster_whisper import WhisperModel
 
 post_id = os.environ["POST_ID"]
 topic = os.environ.get("TOPIC", "").strip()[:120]
-script_text = os.environ.get("SCRIPT_TEXT", "").strip()
+raw_script_text = os.environ.get("SCRIPT_TEXT", "").strip()
 video_format = os.environ.get("VIDEO_FORMAT", "short").strip().lower()
 raw_url = os.environ["RAW_URL"]
 wp_callback = os.environ["WP_CALLBACK"]
@@ -20,13 +20,43 @@ broll_w = W
 broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half above head)
 
 API_HEADERS = {
-    "User-Agent": "BrolfyAIStudio/2.6 (https://brolfyai.site; admin@brolfyai.site)",
+    "User-Agent": "BrolfyAIStudio/3.0 (https://brolfyai.site; admin@brolfyai.site)",
     "Accept": "application/json"
 }
 
-is_placeholder_title = topic.lower().startswith("uploaded video") or len(topic) < 4
+# Support optional [BROLL: keyword] tags if user/Make.com includes them, otherwise strip cleanly
+def parse_explicit_broll_cues(text):
+    tokens = re.split(r"(\[BROLL\s*:\s*[^\]]+\])", text, flags=re.IGNORECASE)
+    cues = []
+    plain = re.sub(r"\[BROLL\s*:\s*[^\]]+\]", "", text, flags=re.IGNORECASE)
+    total_chars = max(1, len(plain))
+    char_cursor = 0
+    pending_query = None
+
+    for tok in tokens:
+        m = re.match(r"^\[BROLL\s*:\s*([^\]]+)\]$", tok.strip(), flags=re.IGNORECASE)
+        if m:
+            if pending_query is not None:
+                cues.append({"query": pending_query, "cue_text": "", "rel_pos": min(0.92, max(0.05, char_cursor / total_chars))})
+            pending_query = m.group(1).strip()
+        else:
+            clean_part = tok.strip()
+            if pending_query is not None:
+                cues.append({"query": pending_query, "cue_text": clean_part[:220], "rel_pos": min(0.92, max(0.05, char_cursor / total_chars))})
+                pending_query = None
+            char_cursor += len(clean_part)
+
+    if pending_query is not None:
+        cues.append({"query": pending_query, "cue_text": "", "rel_pos": 0.85})
+    return cues
+
+explicit_cues = parse_explicit_broll_cues(raw_script_text)
+clean_script_text = re.sub(r"\[BROLL\s*:\s*[^\]]+\]", " ", raw_script_text, flags=re.IGNORECASE)
+clean_script_text = re.sub(r"\s+", " ", clean_script_text).strip()
+
+is_placeholder_title = topic.lower().startswith("uploaded video") or len(topic) < 3
 effective_topic = "" if is_placeholder_title else topic
-effective_script = "" if (script_text.lower().startswith("uploaded video") or len(script_text) < 25) else script_text
+effective_script = "" if (clean_script_text.lower().startswith("uploaded video") or len(clean_script_text) < 15) else clean_script_text
 
 raw_file = f"raw_{post_id}.mp4"
 cfr_file = f"cfr_{post_id}.mp4"
@@ -37,7 +67,7 @@ broll_composed = f"broll_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
 
 # 1. Download & Normalize Raw Video to Constant 30fps
-print(f"1. Downloading & normalizing raw video ({video_format.upper()} {W}x{H})...")
+print(f"1. Downloading & normalizing video ({video_format.upper()} {W}x{H})...")
 r = requests.get(raw_url, headers=API_HEADERS, stream=True)
 with open(raw_file, "wb") as f:
     for chunk in r.iter_content(chunk_size=8192):
@@ -56,8 +86,8 @@ dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", 
 raw_duration = float(subprocess.check_output(dur_cmd).decode().strip())
 print(f"Original duration: {raw_duration:.2f}s")
 
-# 2. Waveform-Based Jump-Cut: Cut Pauses (>0.35s) & Isolated Fillers (hmm/ahh)
-print("2. Detecting audio pauses & isolated fillers (hmm/ahh)...")
+# 2. Waveform-Based Jump-Cut: Remove Pauses (>0.35s) & Isolated Fillers (hmm/ahh)
+print("2. Removing pauses & isolated fillers (hmm/ahh)...")
 sil_proc = subprocess.run(
     ["ffmpeg", "-i", cfr_file, "-af", "silencedetect=noise=-32dB:d=0.35", "-f", "null", "-"],
     capture_output=True, text=True
@@ -92,8 +122,8 @@ for idx, (st, en) in enumerate(speech_blocks):
     else:
         clean_blocks.append([st, en])
 
-if 1 <= len(clean_blocks) <= 55:
-    print(f"Cutting video into {len(clean_blocks)} tight speech segments...")
+if 1 <= len(clean_blocks) <= 60:
+    print(f"Jump-cutting into {len(clean_blocks)} tight speech segments...")
     fc_lines = []
     concat_in = []
     for idx, (st, en) in enumerate(clean_blocks):
@@ -117,8 +147,8 @@ dur_cmd2 = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
 duration = float(subprocess.check_output(dur_cmd2).decode().strip())
 print(f"Tightened duration: {duration:.2f}s")
 
-# 3. Transcribe & Translate Full Audio into Pure English
-print("3. Transcribing & translating full speech into English...")
+# 3. Transcribe & Translate Full Audio into Clean English
+print("3. Transcribing & translating speech into English...")
 subprocess.run(["ffmpeg", "-y", "-i", tight_video, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tight_wav], check=True)
 with wave.open(tight_wav, "rb") as wf:
     frames = wf.readframes(wf.getnframes())
@@ -147,14 +177,14 @@ if groq_key and len(segments) > 0:
                         "role": "system",
                         "content": (
                             "Convert every subtitle segment's 'text' into clean, natural English "
-                            "(fixing any Hindi/Hinglish words or phonetic transcription errors). "
+                            "(fixing any Hindi/Hinglish words or phonetic transcription errors using the Script Reference if provided). "
                             "Keep the exact same 'id' numbers and concise length. "
                             "Return ONLY a valid JSON array: [{\"id\": 0, \"text\": \"...\"}]"
                         )
                     },
                     {
                         "role": "user",
-                        "content": f"Optional Script Reference: {effective_script[:800]}\n\nSegments:\n{json.dumps(seg_payload)}"
+                        "content": f"Topic: {effective_topic}\nScript Reference: {effective_script[:1000]}\n\nSegments:\n{json.dumps(seg_payload)}"
                     }
                 ],
                 "temperature": 0.1
@@ -172,10 +202,10 @@ if groq_key and len(segments) > 0:
                     if i in id_map and id_map[i]:
                         s.text = id_map[i]
     except Exception as e:
-        print("Caption English polish fallback:", e)
+        print("Caption polish fallback:", e)
 
 full_spoken_transcript = " ".join(s.text.strip() for s in segments).strip()
-print("Full Spoken English Transcript:", full_spoken_transcript[:300])
+print("Spoken English Transcript:", full_spoken_transcript[:300])
 
 def fmt_time(sec):
     h = int(sec // 3600)
@@ -203,144 +233,183 @@ with open(srt_file, "w", encoding="utf-8") as srt:
     for i, (st, en, txt) in enumerate(caption_chunks, start=1):
         srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
 
-# 4. Topic-Locked Scene Director (Prevents random house/universe/metaphor clips)
-num_clips = max(4, min(6, int(duration // 8)))
-interval = duration / (num_clips + 0.5)
-scene_slots = []
+# 4. Universal Topic-Agnostic Scene & B-Roll Planner (Reads Script + Audio for ANY Niche)
+def universal_keyword_fallback(text_snippet, fallback_topic):
+    stop = {
+        "this", "that", "with", "from", "have", "what", "when", "where", "which", "their",
+        "about", "there", "these", "those", "would", "could", "should", "into", "just",
+        "like", "know", "your", "they", "them", "then", "than", "very", "more", "some",
+        "also", "only", "even", "such", "make", "made", "does", "doing", "been", "being",
+        "will", "here", "today", "going", "want", "need", "people", "thing", "things",
+        "world", "home", "house", "video", "watch", "tell", "talk", "talking"
+    }
+    words = [w for w in re.findall(r"[A-Za-z]{4,}", f"{text_snippet} {fallback_topic}") if w.lower() not in stop]
+    q2 = " ".join(words[:2]).lower() if len(words) >= 2 else (words[0].lower() if words else "abstract motion")
+    q1 = words[0].lower() if words else "abstract"
+    head = " ".join(words[:3]).upper() if words else "KEY POINT"
+    return q2, q1, [w.lower() for w in words[:4]], head
 
-script_words = effective_script.split()
-chunk_len = max(1, len(script_words) // num_clips) if script_words else 0
+planned_brolls = []
+dynamic_avoid_words = []
 
-for i in range(num_clips):
-    start_t = round(max(1.0, interval * (i + 0.6) - 1.5), 2)
-    end_t = round(min(duration - 0.5, start_t + 3.6), 2)
-    spoken_window = " ".join(
-        seg.text.strip() for seg in segments
-        if seg.end >= (start_t - 2.2) and seg.start <= (end_t + 2.2)
-    ).strip()
-    script_slice = " ".join(script_words[i * chunk_len : (i + 1) * chunk_len]).strip() if script_words else ""
-    context_str = spoken_window if spoken_window else (script_slice or effective_topic or full_spoken_transcript[:200])
-    scene_slots.append({"start": start_t, "end": end_t, "spoken": context_str})
+if len(explicit_cues) > 0:
+    print(f"4A. Using {len(explicit_cues)} explicit [BROLL] tags from script...")
+    cue_times = [round(max(0.8, min(duration - 3.8, c["rel_pos"] * duration)), 2) for c in explicit_cues]
+    if groq_key and len(segments) > 0:
+        try:
+            timed_segs = [{"t": round(s.start, 2), "text": s.text.strip()} for s in segments]
+            cue_list = [{"id": i, "broll": c["query"], "line": c["cue_text"]} for i, c in enumerate(explicit_cues)]
+            align_res = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json={
+                    "model": "llama-3.1-8b-instant",
+                    "messages": [
+                        {"role": "system", "content": "Match each script cue 'line' to the timestamp 't' in Spoken Segments where that idea starts. Return ONLY JSON: [{\"id\": 0, \"start_t\": 3.5}]"},
+                        {"role": "user", "content": f"Spoken Segments:\n{json.dumps(timed_segs)}\n\nScript Cues:\n{json.dumps(cue_list)}"}
+                    ],
+                    "temperature": 0.1
+                },
+                timeout=15
+            )
+            a_json = align_res.json()
+            if "choices" in a_json:
+                raw_a = a_json["choices"][0]["message"]["content"].strip()
+                s_i, e_i = raw_a.find("["), raw_a.rfind("]") + 1
+                if s_i != -1 and e_i != -1:
+                    for item in json.loads(raw_a[s_i:e_i]):
+                        cid, st_val = int(item.get("id", -1)), float(item.get("start_t", -1))
+                        if 0 <= cid < len(cue_times) and 0.0 <= st_val < (duration - 1.0):
+                            cue_times[cid] = round(st_val, 2)
+        except Exception as e:
+            print("Explicit cue alignment fallback:", e)
 
-def detect_domain_defaults(combined_text, n_scenes):
-    t = combined_text.lower()
-    if any(k in t for k in ["ai", "artificial intelligence", "chatgpt", "llm", "gpt", "model", "robot", "chip", "gpu", "nvidia", "software", "code", "coding", "tech"]):
-        pool = [
-            ("artificial intelligence", "ai", ["ai", "artificial", "technology", "digital", "robot", "computer", "cyber"]),
-            ("computer microchip", "microchip", ["chip", "processor", "circuit", "hardware", "technology", "computer", "electronic"]),
-            ("coding laptop", "coding", ["code", "coding", "programming", "software", "computer", "screen", "developer"]),
-            ("robotic technology", "robot", ["robot", "robotics", "ai", "automation", "futuristic", "technology"]),
-            ("data analytics", "data", ["data", "analytics", "network", "digital", "technology", "screen"]),
-            ("futuristic interface", "technology", ["technology", "digital", "screen", "interface", "cyber", "hud"])
-        ]
-        core = "artificial intelligence"
-    elif any(k in t for k in ["money", "finance", "stock", "invest", "rupee", "dollar", "business", "startup", "market", "bank", "tax"]):
-        pool = [
-            ("stock market", "finance", ["stock", "market", "finance", "trading", "chart", "business", "money"]),
-            ("counting money", "money", ["money", "cash", "currency", "finance", "business", "bank"]),
-            ("business meeting", "business", ["business", "office", "meeting", "startup", "laptop", "finance"]),
-            ("financial growth", "investment", ["finance", "growth", "chart", "economy", "business", "money"])
-        ]
-        core = "finance business"
-    elif any(k in t for k in ["health", "fitness", "diet", "doctor", "medical", "workout", "sleep", "brain"]):
-        pool = [
-            ("medical research", "medical", ["medical", "doctor", "hospital", "science", "health", "lab"]),
-            ("healthy lifestyle", "fitness", ["fitness", "workout", "exercise", "health", "running"]),
-            ("human brain", "brain", ["brain", "neuroscience", "medical", "mind", "health"])
-        ]
-        core = "health medical"
-    else:
-        pool = [
-            ("modern technology", "technology", ["technology", "digital", "computer", "screen", "modern"]),
-            ("smartphone app", "smartphone", ["smartphone", "mobile", "phone", "screen", "app", "digital"]),
-            ("creative studio", "studio", ["studio", "camera", "video", "production", "creative"])
-        ]
-        core = effective_topic or "modern technology"
+    last_end = 0.0
+    for idx, c in enumerate(explicit_cues):
+        st = max(cue_times[idx], last_end + 0.4)
+        en = min(duration - 0.3, st + 3.8)
+        if en > st + 0.6:
+            q_clean = c["query"]
+            wq = [w for w in re.findall(r"[A-Za-z0-9]+", q_clean)]
+            planned_brolls.append({
+                "start": round(st, 2),
+                "end": round(en, 2),
+                "video_2w": q_clean,
+                "video_1w": wq[-1] if wq else q_clean,
+                "req_tags": [w.lower() for w in wq if len(w) >= 3],
+                "headline": q_clean.upper(),
+                "subline": effective_topic.upper()[:28] or "VISUAL CUE"
+            })
+            last_end = en
+    detected_topic = effective_topic or explicit_cues[0]["query"]
+else:
+    print("4B. Universal Script + Audio Scene Planner (Works for any topic)...")
+    num_clips = max(4, min(7, int(duration // 8)))
+    interval = duration / (num_clips + 0.5)
+    scene_slots = []
 
-    out = []
-    for i in range(n_scenes):
-        q2, q1, rtags = pool[i % len(pool)]
-        out.append({"video_2w": q2, "video_1w": q1, "req_tags": rtags, "headline": q2.upper()})
-    return core, out
+    script_words = effective_script.split()
+    chunk_len = max(1, len(script_words) // num_clips) if script_words else 0
 
-combined_all = f"{effective_topic} {effective_script} {full_spoken_transcript}"
-core_topic, scene_queries = detect_domain_defaults(combined_all, num_clips)
+    for i in range(num_clips):
+        start_t = round(max(1.0, interval * (i + 0.6) - 1.5), 2)
+        end_t = round(min(duration - 0.5, start_t + 3.7), 2)
+        spoken_window = " ".join(
+            seg.text.strip() for seg in segments
+            if seg.end >= (start_t - 2.2) and seg.start <= (end_t + 2.2)
+        ).strip()
+        script_slice = " ".join(script_words[i * chunk_len : (i + 1) * chunk_len]).strip() if script_words else ""
+        # Prioritize script slice paired with spoken words for exact scene context
+        combined_scene = f"Script: {script_slice} | Spoken: {spoken_window}".strip(" |")
+        if not script_slice and not spoken_window:
+            combined_scene = effective_topic or full_spoken_transcript[:220] or "creative story"
+        scene_slots.append({"start": start_t, "end": end_t, "context": combined_scene})
 
-print(f"4. Matching B-rolls to main topic '{core_topic}' (PIXABAY_API_KEY set: {bool(pixabay_key)})...")
+    detected_topic = effective_topic or "video story"
+    for idx, s in enumerate(scene_slots):
+        q2, q1, rtags, head = universal_keyword_fallback(s["context"], effective_topic)
+        planned_brolls.append({
+            "start": s["start"],
+            "end": s["end"],
+            "video_2w": q2,
+            "video_1w": q1,
+            "req_tags": rtags,
+            "headline": head,
+            "subline": q2.upper()
+        })
 
-if groq_key:
-    try:
-        scenes_prompt = "\n".join([f"Scene {i+1} ({s['start']}s-{s['end']}s): \"{s['spoken'][:280]}\"" for i, s in enumerate(scene_slots)])
-        groq_res = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-            json={
-                "model": "llama-3.1-8b-instant",
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            f"You are a strict topic-locked B-roll director for a {num_clips}-scene video.\n"
-                            f"Topic Hint: {effective_topic or 'Infer from full transcript'}\n"
-                            f"Full Transcript: {full_spoken_transcript[:700]}\n\n"
-                            "First, identify the SINGLE overarching subject of the video as 'core_topic' (e.g. 'artificial intelligence', 'stock market', 'smartphone camera').\n"
-                            "Then, for EACH of the scenes, choose B-roll that STRICTLY illustrates that core_topic AND the specific point in that scene.\n"
-                            "CRITICAL RULES:\n"
-                            "- IGNORE casual Hindi/Hinglish figure-of-speech words like 'ghar' (house/home), 'duniya' (world/universe), 'log' (people), 'cheez' (thing), or 'baat'. NEVER output 'house', 'home', 'universe', 'galaxy', 'planet', 'earth', 'forest', 'train', or 'skull' unless the entire video is literally about real estate or astronomy.\n"
-                            "- Every 'video_2w' and 'video_1w' MUST directly depict the core_topic (e.g. for an AI video: 'artificial intelligence', 'robot hand', 'computer microchip', 'coding screen', 'neural network', 'ai chat').\n"
-                            "- Include 'req_tags': 4-6 lowercase single-word tags that a matching stock clip MUST have (e.g. [\"ai\", \"technology\", \"computer\", \"robot\", \"digital\", \"chip\"]).\n"
-                            "Return ONLY valid JSON object:\n"
-                            "{\"core_topic\": \"...\", \"scenes\": [{\"video_2w\": \"...\", \"video_1w\": \"...\", \"req_tags\": [\"...\"], \"headline\": \"...\"}]}"
-                        )
-                    },
-                    {"role": "user", "content": scenes_prompt}
-                ],
-                "temperature": 0.15
-            },
-            timeout=15
-        )
-        res_json = groq_res.json()
-        if "choices" in res_json:
-            raw_kw = res_json["choices"][0]["message"]["content"].strip()
-            s_i, e_i = raw_kw.find("{"), raw_kw.rfind("}") + 1
-            if s_i != -1 and e_i != -1:
-                parsed_obj = json.loads(raw_kw[s_i:e_i])
-                if isinstance(parsed_obj, dict):
-                    ct = str(parsed_obj.get("core_topic", "")).strip()
-                    if ct:
-                        core_topic = ct
-                    sc_list = parsed_obj.get("scenes", [])
-                    for idx in range(min(num_clips, len(sc_list))):
-                        if isinstance(sc_list[idx], dict):
-                            v2 = str(sc_list[idx].get("video_2w", "")).strip()
-                            v1 = str(sc_list[idx].get("video_1w", "")).strip()
-                            rt = sc_list[idx].get("req_tags", [])
-                            hd = str(sc_list[idx].get("headline", "")).strip()
-                            if v2:
-                                scene_queries[idx]["video_2w"] = v2
-                            if v1:
-                                scene_queries[idx]["video_1w"] = v1
-                            if isinstance(rt, list) and len(rt) > 0:
-                                scene_queries[idx]["req_tags"] = [str(x).lower().strip() for x in rt if str(x).strip()]
-                            if hd:
-                                scene_queries[idx]["headline"] = hd
-    except Exception as e:
-        print("Groq scene extraction fallback:", e)
+    if groq_key:
+        try:
+            scenes_prompt = "\n".join([f"Scene {i+1}: {s['context'][:320]}" for i, s in enumerate(scene_slots)])
+            groq_res = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json={
+                    "model": "llama-3.1-8b-instant",
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                f"You are a universal documentary & social-media B-roll editor for a {num_clips}-scene video on ANY topic (tech, food, gaming, finance, health, travel, education, news, etc.).\n"
+                                f"Title Hint: {effective_topic or 'Detect from script/transcript'}\n"
+                                f"Full Script: {effective_script[:1200]}\n"
+                                f"Full Spoken Transcript: {full_spoken_transcript[:800]}\n\n"
+                                "Read the script and spoken lines carefully, then return a JSON object with:\n"
+                                "1) 'detected_topic': The true 2-3 word main subject of this video.\n"
+                                "2) 'avoid_words': 5-8 lowercase words that would cause false/literal stock-search mismatches for THIS specific topic (e.g. if video is about 'training an AI model', include ['train', 'railway', 'locomotive']; if about 'Apple phone', include ['fruit', 'orchard']; also exclude casual Hindi/Hinglish idioms like 'ghar'/'house' or 'duniya'/'universe' unless the video is literally about houses or space).\n"
+                                f"3) 'scenes': Array of {num_clips} objects, one per scene in order, each with:\n"
+                                "   - 'video_2w': A concrete 2-word stock video query directly depicting what is being explained in THAT scene (must be real-world filmable visuals like 'street food', 'mobile gaming', 'microchip circuit', 'stock chart', 'gym workout', 'mountain road').\n"
+                                "   - 'video_1w': A single concrete visual noun for that scene that guarantees stock footage hits.\n"
+                                "   - 'req_tags': 4-5 lowercase tags that a relevant stock clip for this scene should contain.\n"
+                                "   - 'headline': A crisp 2-3 word uppercase stat or key takeaway from that exact scene.\n"
+                                "Return ONLY valid JSON."
+                            )
+                        },
+                        {"role": "user", "content": scenes_prompt}
+                    ],
+                    "temperature": 0.2
+                },
+                timeout=18
+            )
+            res_json = groq_res.json()
+            if "choices" in res_json:
+                raw_kw = res_json["choices"][0]["message"]["content"].strip()
+                s_i, e_i = raw_kw.find("{"), raw_kw.rfind("}") + 1
+                if s_i != -1 and e_i != -1:
+                    parsed = json.loads(raw_kw[s_i:e_i])
+                    if isinstance(parsed, dict):
+                        dt = str(parsed.get("detected_topic", "")).strip()
+                        if dt:
+                            detected_topic = dt
+                        av = parsed.get("avoid_words", [])
+                        if isinstance(av, list):
+                            dynamic_avoid_words = [str(w).lower().strip() for w in av if str(w).strip()]
+                        sc_list = parsed.get("scenes", [])
+                        for idx in range(min(num_clips, len(sc_list))):
+                            if isinstance(sc_list[idx], dict):
+                                v2 = str(sc_list[idx].get("video_2w", "")).strip()
+                                v1 = str(sc_list[idx].get("video_1w", "")).strip()
+                                rt = sc_list[idx].get("req_tags", [])
+                                hd = str(sc_list[idx].get("headline", "")).strip()
+                                if v2:
+                                    planned_brolls[idx]["video_2w"] = v2
+                                    planned_brolls[idx]["subline"] = v2.upper()
+                                if v1:
+                                    planned_brolls[idx]["video_1w"] = v1
+                                if isinstance(rt, list) and rt:
+                                    planned_brolls[idx]["req_tags"] = [str(x).lower().strip() for x in rt if str(x).strip()]
+                                if hd:
+                                    planned_brolls[idx]["headline"] = hd
+        except Exception as e:
+            print("Groq universal planner fallback:", e)
 
-print(f"Locked Core Topic: '{core_topic}'")
-for idx, sq in enumerate(scene_queries):
-    print(f"  Scene {idx+1} ({scene_slots[idx]['start']}s-{scene_slots[idx]['end']}s): 2w='{sq['video_2w']}' | 1w='{sq['video_1w']}' | tags={sq['req_tags']}")
+print(f"Detected Video Topic: '{detected_topic}' | Dynamic Avoid Words: {dynamic_avoid_words}")
+for idx, pb in enumerate(planned_brolls):
+    print(f"  Scene {idx+1} ({pb['start']}s-{pb['end']}s): 2w='{pb['video_2w']}' | 1w='{pb['video_1w']}' | card='{pb['headline']}'")
 
-# 5. Tag-Validated Pixabay Video Fetcher (Blocks house/universe/off-topic media & prevents duplicates)
-BASE_BAD_WORDS = (
-    "house", "home", "apartment", "bedroom", "kitchen", "living room", "architecture", "real estate",
-    "universe", "galaxy", "nebula", "cosmos", "planet", "astronomy", "outer space", "milky way",
-    "train", "railway", "locomotive", "viaduct", "steam", "station", "railroad",
-    "skull", "skeleton", "wedding", "flower", "forest", "waterfall", "beach", "cat", "dog",
-    "diagram", "chart", "graph", "scheme", "svg", "logo", "icon", "map", "vector", "table"
-)
-# Only block words that are NOT part of the video's actual core topic
-ACTIVE_BAD_WORDS = tuple(b for b in BASE_BAD_WORDS if b not in core_topic.lower())
+# 5. Fetch Tag-Validated Stock Video / Photo / Animated Kinetic Card
+TECHNICAL_NOISE_WORDS = ("diagram", "chart", "graph", "scheme", "svg", "logo", "icon", "vector", "table", "screenshot", "greenscreen", "template")
+ALL_AVOID_WORDS = tuple(set(TECHNICAL_NOISE_WORDS + tuple(dynamic_avoid_words)))
 used_media_ids = set()
 
 def make_ken_burns_from_image(img_path, out_mp4):
@@ -351,29 +420,21 @@ def make_ken_burns_from_image(img_path, out_mp4):
     ], check=True)
 
 def filter_relevant_hits(hits, req_tags):
-    clean_hits = []
+    clean = []
     for h in hits:
-        mid = h.get("id")
-        if mid in used_media_ids:
+        if h.get("id") in used_media_ids:
             continue
         tags_str = h.get("tags", "").lower()
-        if any(b in tags_str for b in ACTIVE_BAD_WORDS):
+        if any(bad in tags_str for bad in ALL_AVOID_WORDS):
             continue
-        clean_hits.append(h)
-
-    if not clean_hits:
+        clean.append(h)
+    if not clean:
         return []
-
-    # Prioritize hits whose tags explicitly match the scene's required topic tags
     if req_tags:
-        tag_matched = [
-            h for h in clean_hits
-            if any(rt in h.get("tags", "").lower() for rt in req_tags)
-        ]
-        if tag_matched:
-            return tag_matched
-
-    return clean_hits
+        matched = [h for h in clean if any(rt in h.get("tags", "").lower() for rt in req_tags)]
+        if matched:
+            return matched
+    return clean
 
 def try_pixabay_video(query, req_tags, idx, out_mp4):
     if not pixabay_key or not query:
@@ -390,7 +451,6 @@ def try_pixabay_video(query, req_tags, idx, out_mp4):
             return False
         hits = filter_relevant_hits(px.json().get("hits", []), req_tags)
         if hits:
-            # Always pick the highest-ranked relevant clip (index 0)
             pick = hits[0]
             vids = pick.get("videos", {})
             link = (
@@ -448,43 +508,42 @@ def try_pixabay_photo(query, req_tags, idx, out_mp4):
         print(f"  Pixabay photo skip ({query}):", e)
     return False
 
-def build_scene_broll(sq_obj, idx):
+def build_broll_clip(pb, idx):
     final_clip = f"norm_br_{idx}.mp4"
-    v2 = sq_obj["video_2w"]
-    v1 = sq_obj["video_1w"]
-    rtags = sq_obj["req_tags"]
-    headline = sq_obj["headline"]
+    v2 = pb["video_2w"]
+    v1 = pb["video_1w"]
+    rtags = pb["req_tags"]
+    headline = pb["headline"]
+    subline = pb["subline"]
 
-    # 1. Try Scene-Specific 2-Word Stock Video
+    # 1. Scene-specific 2-word stock video
     if try_pixabay_video(v2, rtags, idx, final_clip):
         return final_clip
-
-    # 2. Try Scene-Specific 1-Word Core Noun Stock Video
+    # 2. Scene-specific 1-word core noun stock video
     if v1.lower() != v2.lower() and try_pixabay_video(v1, rtags, idx, final_clip):
         return final_clip
-
-    # 3. Fallback to Overall Locked Core Topic Stock Video (e.g. 'artificial intelligence')
-    if core_topic.lower() not in (v2.lower(), v1.lower()) and try_pixabay_video(core_topic, rtags, idx, final_clip):
+    # 3. Scene-specific photo with Ken Burns motion
+    if try_pixabay_photo(v2, rtags, idx, final_clip):
         return final_clip
+    # 4. Overall detected topic stock video
+    if detected_topic.lower() not in (v2.lower(), v1.lower(), "video story"):
+        if try_pixabay_video(detected_topic, rtags, idx, final_clip):
+            return final_clip
 
-    # 4. Try Topic-Validated Stock Photo with Ken Burns Motion
-    if try_pixabay_photo(v2, rtags, idx, final_clip) or try_pixabay_photo(core_topic, rtags, idx, final_clip):
-        return final_clip
-
-    # 5. Scene-Matched Kinetic Stat Card
-    clean_head = re.sub(r"[^A-Za-z0-9 %₹$+-]+", "", headline).strip().upper()[:24] or "KEY INSIGHT"
-    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", v2).strip().upper()[:28]
-    box_h = 210
+    # 5. Animated Kinetic Motion-Graphic Card (Fallback when no stock media matches)
+    clean_head = re.sub(r"[^A-Za-z0-9 %₹$+-]+", "", headline).strip().upper()[:24] or "KEY POINT"
+    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", subline).strip().upper()[:28]
+    box_h = 220
     box_y = (broll_h - box_h) // 2
     head_sz = 54 if is_long else 46
     sub_sz = 28 if is_long else 24
     vf_card = (
-        f"drawbox=x=50:y={box_y}:w={broll_w - 100}:h={box_h}:color=#1e293b@0.95:t=fill,"
-        f"drawbox=x=50:y={box_y}:w=16:h={box_h}:color=#38bdf8@1.0:t=fill,"
+        f"drawbox=x=50:y={box_y}:w={broll_w - 100}:h={box_h}:color=#1e293b@0.96:t=fill,"
+        f"drawbox=x=50:y={box_y}:w='min({broll_w - 100}, 20 + t*260)':h=10:color=#38bdf8@1.0:t=fill,"
         f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
-        f"text='{clean_head}':fontcolor=#facc15:fontsize={head_sz}:x=(w-text_w)/2:y={box_y + 44},"
+        f"text='{clean_head}':fontcolor=#facc15:fontsize={head_sz}:x=(w-text_w)/2:y={box_y + 48},"
         f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
-        f"text='{clean_sub}':fontcolor=#e2e8f0:fontsize={sub_sz}:x=(w-text_w)/2:y={box_y + 126},"
+        f"text='{clean_sub}':fontcolor=#e2e8f0:fontsize={sub_sz}:x=(w-text_w)/2:y={box_y + 132},"
         f"format=yuv420p"
     )
     subprocess.run([
@@ -493,14 +552,14 @@ def build_scene_broll(sq_obj, idx):
         "-vf", vf_card,
         "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
     ], check=True)
-    print(f"  -> Generated Scene Stat Card: {clean_head}")
+    print(f"  -> Generated Animated Motion Card: {clean_head}")
     return final_clip
 
 broll_entries = []
-for idx, sq in enumerate(scene_queries):
-    clip_path = build_scene_broll(sq, idx)
+for idx, pb in enumerate(planned_brolls):
+    clip_path = build_broll_clip(pb, idx)
     if clip_path and os.path.exists(clip_path):
-        broll_entries.append((scene_slots[idx]["start"], scene_slots[idx]["end"], clip_path))
+        broll_entries.append((pb["start"], pb["end"], clip_path))
 
 # 6. Overlay B-Roll Above Head (Shifts camera down 360px during Short B-roll so eyes stay visible)
 if len(broll_entries) > 0 and duration >= 5:
