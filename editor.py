@@ -20,11 +20,10 @@ broll_w = W
 broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half above head)
 
 API_HEADERS = {
-    "User-Agent": "BrolfyAIStudio/3.0 (https://brolfyai.site; admin@brolfyai.site)",
+    "User-Agent": "BrolfyAIStudio/3.1 (https://brolfyai.site; admin@brolfyai.site)",
     "Accept": "application/json"
 }
 
-# Support optional [BROLL: keyword] tags if user/Make.com includes them, otherwise strip cleanly
 def parse_explicit_broll_cues(text):
     tokens = re.split(r"(\[BROLL\s*:\s*[^\]]+\])", text, flags=re.IGNORECASE)
     cues = []
@@ -233,7 +232,7 @@ with open(srt_file, "w", encoding="utf-8") as srt:
     for i, (st, en, txt) in enumerate(caption_chunks, start=1):
         srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
 
-# 4. Universal Topic-Agnostic Scene & B-Roll Planner (Reads Script + Audio for ANY Niche)
+# 4. Universal Topic-Agnostic Scene & B-Roll Planner
 def universal_keyword_fallback(text_snippet, fallback_topic):
     stop = {
         "this", "that", "with", "from", "have", "what", "when", "where", "which", "their",
@@ -303,7 +302,7 @@ if len(explicit_cues) > 0:
             last_end = en
     detected_topic = effective_topic or explicit_cues[0]["query"]
 else:
-    print("4B. Universal Script + Audio Scene Planner (Works for any topic)...")
+    print("4B. Universal Script + Audio Scene Planner...")
     num_clips = max(4, min(7, int(duration // 8)))
     interval = duration / (num_clips + 0.5)
     scene_slots = []
@@ -319,7 +318,6 @@ else:
             if seg.end >= (start_t - 2.2) and seg.start <= (end_t + 2.2)
         ).strip()
         script_slice = " ".join(script_words[i * chunk_len : (i + 1) * chunk_len]).strip() if script_words else ""
-        # Prioritize script slice paired with spoken words for exact scene context
         combined_scene = f"Script: {script_slice} | Spoken: {spoken_window}".strip(" |")
         if not script_slice and not spoken_window:
             combined_scene = effective_topic or full_spoken_transcript[:220] or "creative story"
@@ -350,18 +348,18 @@ else:
                         {
                             "role": "system",
                             "content": (
-                                f"You are a universal documentary & social-media B-roll editor for a {num_clips}-scene video on ANY topic (tech, food, gaming, finance, health, travel, education, news, etc.).\n"
+                                f"You are a universal B-roll editor for a {num_clips}-scene video on ANY topic.\n"
                                 f"Title Hint: {effective_topic or 'Detect from script/transcript'}\n"
                                 f"Full Script: {effective_script[:1200]}\n"
                                 f"Full Spoken Transcript: {full_spoken_transcript[:800]}\n\n"
-                                "Read the script and spoken lines carefully, then return a JSON object with:\n"
-                                "1) 'detected_topic': The true 2-3 word main subject of this video.\n"
-                                "2) 'avoid_words': 5-8 lowercase words that would cause false/literal stock-search mismatches for THIS specific topic (e.g. if video is about 'training an AI model', include ['train', 'railway', 'locomotive']; if about 'Apple phone', include ['fruit', 'orchard']; also exclude casual Hindi/Hinglish idioms like 'ghar'/'house' or 'duniya'/'universe' unless the video is literally about houses or space).\n"
-                                f"3) 'scenes': Array of {num_clips} objects, one per scene in order, each with:\n"
-                                "   - 'video_2w': A concrete 2-word stock video query directly depicting what is being explained in THAT scene (must be real-world filmable visuals like 'street food', 'mobile gaming', 'microchip circuit', 'stock chart', 'gym workout', 'mountain road').\n"
-                                "   - 'video_1w': A single concrete visual noun for that scene that guarantees stock footage hits.\n"
-                                "   - 'req_tags': 4-5 lowercase tags that a relevant stock clip for this scene should contain.\n"
-                                "   - 'headline': A crisp 2-3 word uppercase stat or key takeaway from that exact scene.\n"
+                                "Return a JSON object with:\n"
+                                "1) 'detected_topic': 2-3 word main subject.\n"
+                                "2) 'avoid_words': 5-8 lowercase words that would cause false stock-search mismatches for THIS topic.\n"
+                                f"3) 'scenes': Array of {num_clips} objects, each with:\n"
+                                "   - 'video_2w': Concrete 2-word stock video query depicting what is being explained in THAT scene.\n"
+                                "   - 'video_1w': Single concrete visual noun for that scene.\n"
+                                "   - 'req_tags': 4-5 lowercase tags a relevant stock clip should contain.\n"
+                                "   - 'headline': Crisp 2-3 word uppercase takeaway from that exact scene.\n"
                                 "Return ONLY valid JSON."
                             )
                         },
@@ -403,11 +401,11 @@ else:
         except Exception as e:
             print("Groq universal planner fallback:", e)
 
-print(f"Detected Video Topic: '{detected_topic}' | Dynamic Avoid Words: {dynamic_avoid_words}")
+print(f"Detected Video Topic: '{detected_topic}'")
 for idx, pb in enumerate(planned_brolls):
     print(f"  Scene {idx+1} ({pb['start']}s-{pb['end']}s): 2w='{pb['video_2w']}' | 1w='{pb['video_1w']}' | card='{pb['headline']}'")
 
-# 5. Fetch Tag-Validated Stock Video / Photo / Animated Kinetic Card
+# 5. Fetch Tag-Validated Stock Video / Photo / Safe Kinetic Card
 TECHNICAL_NOISE_WORDS = ("diagram", "chart", "graph", "scheme", "svg", "logo", "icon", "vector", "table", "screenshot", "greenscreen", "template")
 ALL_AVOID_WORDS = tuple(set(TECHNICAL_NOISE_WORDS + tuple(dynamic_avoid_words)))
 used_media_ids = set()
@@ -516,33 +514,30 @@ def build_broll_clip(pb, idx):
     headline = pb["headline"]
     subline = pb["subline"]
 
-    # 1. Scene-specific 2-word stock video
     if try_pixabay_video(v2, rtags, idx, final_clip):
         return final_clip
-    # 2. Scene-specific 1-word core noun stock video
     if v1.lower() != v2.lower() and try_pixabay_video(v1, rtags, idx, final_clip):
         return final_clip
-    # 3. Scene-specific photo with Ken Burns motion
     if try_pixabay_photo(v2, rtags, idx, final_clip):
         return final_clip
-    # 4. Overall detected topic stock video
     if detected_topic.lower() not in (v2.lower(), v1.lower(), "video story"):
         if try_pixabay_video(detected_topic, rtags, idx, final_clip):
             return final_clip
 
-    # 5. Animated Kinetic Motion-Graphic Card (Fallback when no stock media matches)
-    clean_head = re.sub(r"[^A-Za-z0-9 %₹$+-]+", "", headline).strip().upper()[:24] or "KEY POINT"
+    # Safe Static-Dimension Kinetic Card (No invalid 't' variable in drawbox & no '%' expansion bug)
+    clean_head = re.sub(r"[^A-Za-z0-9 $+-]+", "", headline.replace("%", " PERCENT")).strip().upper()[:24] or "KEY POINT"
     clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", subline).strip().upper()[:28]
+    box_w = broll_w - 100
     box_h = 220
     box_y = (broll_h - box_h) // 2
     head_sz = 54 if is_long else 46
     sub_sz = 28 if is_long else 24
     vf_card = (
-        f"drawbox=x=50:y={box_y}:w={broll_w - 100}:h={box_h}:color=#1e293b@0.96:t=fill,"
-        f"drawbox=x=50:y={box_y}:w='min({broll_w - 100}, 20 + t*260)':h=10:color=#38bdf8@1.0:t=fill,"
-        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawbox=x=50:y={box_y}:w={box_w}:h={box_h}:color=#1e293b@0.96:t=fill,"
+        f"drawbox=x=50:y={box_y}:w={box_w}:h=10:color=#38bdf8@1.0:t=fill,"
+        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:"
         f"text='{clean_head}':fontcolor=#facc15:fontsize={head_sz}:x=(w-text_w)/2:y={box_y + 48},"
-        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
+        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:"
         f"text='{clean_sub}':fontcolor=#e2e8f0:fontsize={sub_sz}:x=(w-text_w)/2:y={box_y + 132},"
         f"format=yuv420p"
     )
@@ -552,7 +547,7 @@ def build_broll_clip(pb, idx):
         "-vf", vf_card,
         "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
     ], check=True)
-    print(f"  -> Generated Animated Motion Card: {clean_head}")
+    print(f"  -> Generated Motion Card: {clean_head}")
     return final_clip
 
 broll_entries = []
