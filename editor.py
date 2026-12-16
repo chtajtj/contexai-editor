@@ -2,7 +2,7 @@ import os, re, json, wave, socket, subprocess, requests
 import numpy as np
 from faster_whisper import WhisperModel
 
-# Force IPv4 on GitHub Actions runners (fixes [Errno 101] Network is unreachable on IPv6 domains)
+# Force IPv4 on GitHub Actions runners
 try:
     import urllib3.util.connection as urllib3_cn
     urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
@@ -78,8 +78,8 @@ srt_file = f"subs_{post_id}.srt"
 broll_composed = f"broll_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
 
-# 1. Download Raw Video over IPv4 (requests + curl -4 fallback)
-print(f"1. Downloading raw video over IPv4 from {raw_url}...")
+# 1. Download Raw Video over IPv4
+print(f"1. Downloading raw video ({video_format.upper()} {W}x{H})...")
 downloaded = False
 try:
     r = requests.get(raw_url, headers=BROWSER_HEADERS, stream=True, timeout=60)
@@ -91,7 +91,7 @@ try:
         if os.path.exists(raw_file) and os.path.getsize(raw_file) > 10000:
             downloaded = True
 except Exception as dl_err:
-    print("Python IPv4 download warning, trying curl -4:", dl_err)
+    print("Python download warning, trying curl -4:", dl_err)
 
 if not downloaded:
     subprocess.run([
@@ -101,13 +101,13 @@ if not downloaded:
     ], check=True)
 
 if not os.path.exists(raw_file) or os.path.getsize(raw_file) < 10000:
-    raise RuntimeError("Failed to download raw video file (empty or blocked).")
+    raise RuntimeError("Failed to download raw video file.")
 
 subprocess.run([
     "ffmpeg", "-y", "-i", raw_file,
     "-vf", f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,format=yuv420p",
     "-r", "30", "-vsync", "cfr",
-    "-c:v", "libx264", "-preset", "fast", "-crf", "21",
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
     "-c:a", "aac", "-ar", "44100", "-ac", "2",
     cfr_file
 ], check=True)
@@ -166,7 +166,7 @@ if 1 <= len(clean_blocks) <= 60:
         "ffmpeg", "-y", "-i", cfr_file,
         "-filter_complex", "".join(fc_lines),
         "-map", "[outv]", "-map", "[outa]",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         "-c:a", "aac", "-b:a", "128k",
         tight_video
     ], check=True)
@@ -177,18 +177,18 @@ dur_cmd2 = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
 duration = float(subprocess.check_output(dur_cmd2).decode().strip())
 print(f"Tightened duration: {duration:.2f}s")
 
-# 3. Transcribe & Translate Full Audio into Clean English
+# 3. Fast English Transcription + Groq Script-Aware Polish
 print("3. Transcribing & translating speech into English...")
 subprocess.run(["ffmpeg", "-y", "-i", tight_video, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tight_wav], check=True)
 with wave.open(tight_wav, "rb") as wf:
     frames = wf.readframes(wf.getnframes())
     tight_audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
-model = WhisperModel("small", device="cpu", compute_type="int8")
+model = WhisperModel("base", device="cpu", compute_type="int8")
 raw_segs, _ = model.transcribe(
     tight_audio_np,
     task="translate",
-    beam_size=5,
+    beam_size=2,
     vad_filter=False,
     condition_on_previous_text=False
 )
@@ -207,14 +207,14 @@ if groq_key and len(segments) > 0:
                         "role": "system",
                         "content": (
                             "Convert every subtitle segment's 'text' into clean, natural English "
-                            "(fixing any Hindi/Hinglish words or phonetic errors using the Script Reference if provided). "
+                            "(fixing any Hindi/Hinglish words or phonetic errors using the Script Reference if provided — e.g. 'arabon' means 'billions', not 'Arab'). "
                             "Keep the exact same 'id' numbers and concise length. "
                             "Return ONLY a valid JSON array: [{\"id\": 0, \"text\": \"...\"}]"
                         )
                     },
                     {
                         "role": "user",
-                        "content": f"Topic: {effective_topic}\nScript Reference: {effective_script[:1000]}\n\nSegments:\n{json.dumps(seg_payload)}"
+                        "content": f"Topic: {effective_topic}\nScript Reference: {effective_script[:1200]}\n\nSegments:\n{json.dumps(seg_payload)}"
                     }
                 ],
                 "temperature": 0.1
@@ -263,7 +263,7 @@ with open(srt_file, "w", encoding="utf-8") as srt:
     for i, (st, en, txt) in enumerate(caption_chunks, start=1):
         srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
 
-# 4. Universal Scene & B-Roll Planner
+# 4. Topic-Locked Scene & B-Roll Planner (Ignores passing examples/analogies)
 def universal_keyword_fallback(text_snippet, fallback_topic):
     stop = {
         "this", "that", "with", "from", "have", "what", "when", "where", "which", "their",
@@ -271,16 +271,18 @@ def universal_keyword_fallback(text_snippet, fallback_topic):
         "like", "know", "your", "they", "them", "then", "than", "very", "more", "some",
         "also", "only", "even", "such", "make", "made", "does", "doing", "been", "being",
         "will", "here", "today", "going", "want", "need", "people", "thing", "things",
-        "world", "home", "house", "video", "watch", "tell", "talk", "talking"
+        "world", "home", "house", "video", "watch", "tell", "talk", "talking", "delhi", "india"
     }
-    words = [w for w in re.findall(r"[A-Za-z]{4,}", f"{text_snippet} {fallback_topic}") if w.lower() not in stop]
-    q2 = " ".join(words[:2]).lower() if len(words) >= 2 else (words[0].lower() if words else "abstract motion")
-    q1 = words[0].lower() if words else "abstract"
+    src = fallback_topic if len(fallback_topic) >= 4 else text_snippet
+    words = [w for w in re.findall(r"[A-Za-z]{3,}", src) if w.lower() not in stop]
+    q2 = " ".join(words[:2]).lower() if len(words) >= 2 else (words[0].lower() if words else "technology")
+    q1 = words[0].lower() if words else "technology"
     head = " ".join(words[:3]).upper() if words else "KEY POINT"
-    return q2, q1, [w.lower() for w in words[:4]], head
+    return q2, q1, [w.lower() for w in words[:5]], head
 
 planned_brolls = []
 dynamic_avoid_words = []
+topic_domain_tags = []
 
 if len(explicit_cues) > 0:
     print(f"4A. Using {len(explicit_cues)} explicit [BROLL] tags...")
@@ -320,21 +322,22 @@ if len(explicit_cues) > 0:
         en = min(duration - 0.3, st + 3.8)
         if en > st + 0.6:
             q_clean = c["query"]
-            wq = [w for w in re.findall(r"[A-Za-z0-9]+", q_clean)]
+            wq = [w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", q_clean)]
             planned_brolls.append({
                 "start": round(st, 2),
                 "end": round(en, 2),
                 "video_2w": q_clean,
                 "video_1w": wq[-1] if wq else q_clean,
-                "req_tags": [w.lower() for w in wq if len(w) >= 3],
+                "req_tags": wq,
                 "headline": q_clean.upper(),
                 "subline": effective_topic.upper()[:28] or "VISUAL CUE"
             })
+            topic_domain_tags.extend(wq)
             last_end = en
     detected_topic = effective_topic or explicit_cues[0]["query"]
 else:
-    print("4B. Universal Script + Audio Scene Planner...")
-    num_clips = max(4, min(7, int(duration // 8)))
+    print("4B. Topic-Locked Scene Planner (Ignoring passing examples)...")
+    num_clips = max(4, min(6, int(duration // 8)))
     interval = duration / (num_clips + 0.5)
     scene_slots = []
 
@@ -354,7 +357,7 @@ else:
             combined_scene = effective_topic or full_spoken_transcript[:220] or "creative story"
         scene_slots.append({"start": start_t, "end": end_t, "context": combined_scene})
 
-    detected_topic = effective_topic or "video story"
+    detected_topic = effective_topic or "technology"
     for idx, s in enumerate(scene_slots):
         q2, q1, rtags, head = universal_keyword_fallback(s["context"], effective_topic)
         planned_brolls.append({
@@ -366,6 +369,7 @@ else:
             "headline": head,
             "subline": q2.upper()
         })
+        topic_domain_tags.extend(rtags)
 
     if groq_key:
         try:
@@ -379,24 +383,31 @@ else:
                         {
                             "role": "system",
                             "content": (
-                                f"You are a universal B-roll editor for a {num_clips}-scene video on ANY topic.\n"
-                                f"Title Hint: {effective_topic or 'Detect from script/transcript'}\n"
+                                f"You are a strict topic-locked B-roll director for a {num_clips}-scene video.\n"
+                                f"Title Hint: {effective_topic or 'Infer from script/transcript'}\n"
                                 f"Full Script: {effective_script[:1200]}\n"
                                 f"Full Spoken Transcript: {full_spoken_transcript[:800]}\n\n"
-                                "Return a JSON object with:\n"
-                                "1) 'detected_topic': 2-3 word main subject.\n"
-                                "2) 'avoid_words': 5-8 lowercase words that would cause false stock-search mismatches for THIS topic.\n"
-                                f"3) 'scenes': Array of {num_clips} objects, each with:\n"
-                                "   - 'video_2w': Concrete 2-word stock video query depicting what is being explained in THAT scene.\n"
-                                "   - 'video_1w': Single concrete visual noun for that scene.\n"
-                                "   - 'req_tags': 4-5 lowercase tags a relevant stock clip should contain.\n"
-                                "   - 'headline': Crisp 2-3 word uppercase takeaway from that exact scene.\n"
-                                "Return ONLY valid JSON."
+                                "CRITICAL RULE: Identify the ONE overarching main subject ('detected_topic', e.g. 'artificial intelligence', 'stock trading', 'indian street food'). "
+                                "NEVER search for passing examples, metaphors, city names, or analogies mentioned inside a sentence (for example, if an AI video says 'Suppose you type capital of India Delhi' or 'billions of sentences', DO NOT search for 'Delhi', 'India', 'city', 'street', 'books', or 'mosque' — every scene MUST still depict AI, chatbots, typing prompts, neural networks, or data!).\n\n"
+                                "Return ONLY a valid JSON object:\n"
+                                "{\n"
+                                "  \"detected_topic\": \"2-3 word main subject\",\n"
+                                "  \"topic_tags\": [\"8 lowercase single-word Pixabay tags that strictly belong to this main subject\"],\n"
+                                "  \"avoid_words\": [\"6 lowercase words from passing examples/false matches to block\"],\n"
+                                f"  \"scenes\": [\n"
+                                "    {\n"
+                                "      \"video_2w\": \"2-word stock video query strictly depicting the main subject's concept in this scene\",\n"
+                                "      \"video_1w\": \"single concrete visual noun for the main subject\",\n"
+                                "      \"req_tags\": [\"4 lowercase tags a matching clip MUST have\"],\n"
+                                "      \"headline\": \"2-3 word uppercase takeaway from this scene\"\n"
+                                "    }\n"
+                                "  ]\n"
+                                "}"
                             )
                         },
                         {"role": "user", "content": scenes_prompt}
                     ],
-                    "temperature": 0.2
+                    "temperature": 0.15
                 },
                 timeout=18
             )
@@ -410,6 +421,9 @@ else:
                         dt = str(parsed.get("detected_topic", "")).strip()
                         if dt:
                             detected_topic = dt
+                        tt = parsed.get("topic_tags", [])
+                        if isinstance(tt, list) and tt:
+                            topic_domain_tags = [str(w).lower().strip() for w in tt if len(str(w).strip()) >= 2]
                         av = parsed.get("avoid_words", [])
                         if isinstance(av, list):
                             dynamic_avoid_words = [str(w).lower().strip() for w in av if str(w).strip()]
@@ -426,17 +440,18 @@ else:
                                 if v1:
                                     planned_brolls[idx]["video_1w"] = v1
                                 if isinstance(rt, list) and rt:
-                                    planned_brolls[idx]["req_tags"] = [str(x).lower().strip() for x in rt if str(x).strip()]
+                                    planned_brolls[idx]["req_tags"] = [str(x).lower().strip() for x in rt if len(str(x).strip()) >= 2]
                                 if hd:
                                     planned_brolls[idx]["headline"] = hd
         except Exception as e:
-            print("Groq universal planner fallback:", e)
+            print("Groq planner fallback:", e)
 
-print(f"Detected Video Topic: '{detected_topic}'")
+topic_domain_tags = list(set(topic_domain_tags + [w.lower() for w in re.findall(r"[A-Za-z]{2,}", detected_topic)]))
+print(f"Detected Main Topic: '{detected_topic}' | Domain Tags: {topic_domain_tags}")
 for idx, pb in enumerate(planned_brolls):
     print(f"  Scene {idx+1} ({pb['start']}s-{pb['end']}s): 2w='{pb['video_2w']}' | 1w='{pb['video_1w']}' | card='{pb['headline']}'")
 
-# 5. Fetch Tag-Validated Stock Video / Photo / Pillow Kinetic Card
+# 5. Strictly Tag-Verified Stock Video / Photo / Pillow Card (Never accepts unverified random clips)
 TECHNICAL_NOISE_WORDS = ("diagram", "chart", "graph", "scheme", "svg", "logo", "icon", "vector", "table", "screenshot", "greenscreen", "template")
 ALL_AVOID_WORDS = tuple(set(TECHNICAL_NOISE_WORDS + tuple(dynamic_avoid_words)))
 used_media_ids = set()
@@ -445,10 +460,10 @@ def make_ken_burns_from_image(img_path, out_mp4):
     subprocess.run([
         "ffmpeg", "-y", "-loop", "1", "-i", img_path,
         "-vf", f"scale=1920:-1,zoompan=z='min(zoom+0.002,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=120:s={broll_w}x{broll_h}:fps=30,format=yuv420p",
-        "-t", "4", "-c:v", "libx264", "-preset", "fast", out_mp4
+        "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", out_mp4
     ], check=True)
 
-def filter_relevant_hits(hits, req_tags):
+def filter_strict_hits(hits, req_tags):
     clean = []
     for h in hits:
         if h.get("id") in used_media_ids:
@@ -457,13 +472,24 @@ def filter_relevant_hits(hits, req_tags):
         if any(bad in tags_str for bad in ALL_AVOID_WORDS):
             continue
         clean.append(h)
+
     if not clean:
         return []
+
+    # 1. Must match scene-specific required tags
     if req_tags:
-        matched = [h for h in clean if any(rt in h.get("tags", "").lower() for rt in req_tags)]
-        if matched:
-            return matched
-    return clean
+        scene_matched = [h for h in clean if any(rt in h.get("tags", "").lower() for rt in req_tags)]
+        if scene_matched:
+            return scene_matched
+
+    # 2. Or must match overall locked topic domain tags
+    if topic_domain_tags:
+        domain_matched = [h for h in clean if any(dt in h.get("tags", "").lower() for dt in topic_domain_tags)]
+        if domain_matched:
+            return domain_matched
+
+    # 3. Never return unverified off-topic hits
+    return []
 
 def try_pixabay_video(query, req_tags, idx, out_mp4):
     if not pixabay_key or not query:
@@ -473,12 +499,12 @@ def try_pixabay_video(query, req_tags, idx, out_mp4):
         px = requests.get(
             "https://pixabay.com/api/videos/",
             headers=BROWSER_HEADERS,
-            params={"key": pixabay_key, "q": query, "safesearch": "true", "per_page": 10},
+            params={"key": pixabay_key, "q": query, "safesearch": "true", "per_page": 15},
             timeout=15
         )
         if px.status_code != 200:
             return False
-        hits = filter_relevant_hits(px.json().get("hits", []), req_tags)
+        hits = filter_strict_hits(px.json().get("hits", []), req_tags)
         if hits:
             pick = hits[0]
             vids = pick.get("videos", {})
@@ -500,10 +526,10 @@ def try_pixabay_video(query, req_tags, idx, out_mp4):
                             "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid,
                             "-t", "4", "-r", "30",
                             "-vf", f"scale={broll_w}:{broll_h}:force_original_aspect_ratio=increase,crop={broll_w}:{broll_h},setsar=1,format=yuv420p",
-                            "-an", "-c:v", "libx264", "-preset", "fast", out_mp4
+                            "-an", "-c:v", "libx264", "-preset", "ultrafast", out_mp4
                         ], check=True)
                         used_media_ids.add(pick.get("id"))
-                        print(f"  -> Matched Pixabay Video [{pick.get('tags', '')[:50]}] for '{query}'")
+                        print(f"  -> Verified Video [{pick.get('tags', '')[:50]}] for '{query}'")
                         return True
     except Exception as e:
         print(f"  Pixabay video skip ({query}):", e)
@@ -517,11 +543,11 @@ def try_pixabay_photo(query, req_tags, idx, out_mp4):
         px_img = requests.get(
             "https://pixabay.com/api/",
             headers=BROWSER_HEADERS,
-            params={"key": pixabay_key, "q": query, "image_type": "photo", "safesearch": "true", "per_page": 10},
+            params={"key": pixabay_key, "q": query, "image_type": "photo", "safesearch": "true", "per_page": 15},
             timeout=15
         )
         if px_img.status_code == 200:
-            hits = filter_relevant_hits(px_img.json().get("hits", []), req_tags)
+            hits = filter_strict_hits(px_img.json().get("hits", []), req_tags)
             if hits:
                 pick = hits[0]
                 img_url = pick.get("largeImageURL")
@@ -532,7 +558,7 @@ def try_pixabay_photo(query, req_tags, idx, out_mp4):
                             imf.write(ir.content)
                         make_ken_burns_from_image(raw_img, out_mp4)
                         used_media_ids.add(pick.get("id"))
-                        print(f"  -> Matched Pixabay Photo [{pick.get('tags', '')[:50]}] for '{query}'")
+                        print(f"  -> Verified Photo [{pick.get('tags', '')[:50]}] for '{query}'")
                         return True
     except Exception as e:
         print(f"  Pixabay photo skip ({query}):", e)
@@ -573,9 +599,9 @@ def generate_pillow_card_mp4(headline, subline, idx, out_mp4):
         "ffmpeg", "-y", "-loop", "1", "-i", card_png,
         "-t", "4", "-r", "30",
         "-vf", f"scale={broll_w}:{broll_h},format=yuv420p",
-        "-c:v", "libx264", "-preset", "fast", out_mp4
+        "-c:v", "libx264", "-preset", "ultrafast", out_mp4
     ], check=True)
-    print(f"  -> Generated Pillow Motion Card: {clean_head}")
+    print(f"  -> Generated Topic Takeaway Card: {clean_head}")
 
 def build_broll_clip(pb, idx):
     final_clip = f"norm_br_{idx}.mp4"
@@ -585,16 +611,21 @@ def build_broll_clip(pb, idx):
     headline = pb["headline"]
     subline = pb["subline"]
 
+    # 1. Scene-specific 2-word verified stock video
     if try_pixabay_video(v2, rtags, idx, final_clip):
         return final_clip
+    # 2. Scene-specific 1-word verified stock video
     if v1.lower() != v2.lower() and try_pixabay_video(v1, rtags, idx, final_clip):
         return final_clip
-    if try_pixabay_photo(v2, rtags, idx, final_clip):
-        return final_clip
-    if detected_topic.lower() not in (v2.lower(), v1.lower(), "video story"):
-        if try_pixabay_video(detected_topic, rtags, idx, final_clip):
+    # 3. Overall locked main topic verified stock video (fetches top 15 distinct clips)
+    if detected_topic.lower() not in (v2.lower(), v1.lower()):
+        if try_pixabay_video(detected_topic, topic_domain_tags, idx, final_clip):
             return final_clip
+    # 4. Topic-verified photo with Ken Burns motion
+    if try_pixabay_photo(v2, rtags, idx, final_clip) or try_pixabay_photo(detected_topic, topic_domain_tags, idx, final_clip):
+        return final_clip
 
+    # 5. Clean Topic Takeaway Card
     generate_pillow_card_mp4(headline, subline, idx, final_clip)
     return final_clip
 
@@ -605,11 +636,11 @@ for idx, pb in enumerate(planned_brolls):
         if clip_path and os.path.exists(clip_path):
             broll_entries.append((pb["start"], pb["end"], clip_path))
     except Exception as e:
-        print(f"  B-roll slot {idx+1} skipped due to error:", e)
+        print(f"  B-roll slot {idx+1} skipped:", e)
 
-# 6. Overlay B-Roll Above Head (Shifts camera down 360px during Short B-roll so eyes stay visible)
+# 6. Overlay B-Roll Above Head (Shifts camera down 360px during Short B-roll)
 if len(broll_entries) > 0 and duration >= 5:
-    print(f"5. Overlaying {len(broll_entries)} B-roll clips ({'Full Screen' if is_long else 'Top Half Above Head'})...")
+    print(f"5. Overlaying {len(broll_entries)} verified B-roll clips...")
     inputs = ["-i", tight_video]
     valid_entries = [(st, en, bf) for st, en, bf in broll_entries if en > st + 0.4]
     for _, _, bf in valid_entries:
@@ -639,7 +670,7 @@ if len(broll_entries) > 0 and duration >= 5:
         "-filter_complex", filter_complex,
         "-map", f"[{last_label}]", "-map", "0:a?",
         "-t", str(duration),
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         "-c:a", "aac", broll_composed
     ], check=True)
     working_video = broll_composed
@@ -657,7 +688,7 @@ try:
         "ffmpeg", "-y", "-i", working_video,
         "-vf", f"subtitles={srt_file}:force_style='{style}'",
         "-af", "loudnorm",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
         "-c:a", "aac", "-b:a", "128k",
         out_file
     ], check=True)
@@ -666,7 +697,7 @@ except Exception as sub_err:
     subprocess.run([
         "ffmpeg", "-y", "-i", working_video,
         "-af", "loudnorm",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
         "-c:a", "aac", "-b:a", "128k",
         out_file
     ], check=True)
@@ -699,7 +730,7 @@ if "browser_download_url" not in up_json:
 
 edited_cdn_url = up_json["browser_download_url"]
 
-# 9. Notify WordPress Dashboard over IPv4 (with curl -4 fallback)
+# 9. Notify WordPress Dashboard over IPv4
 payload_dict = {
     "secret": wp_secret,
     "post_id": post_id,
