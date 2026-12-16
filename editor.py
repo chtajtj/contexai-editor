@@ -1,4 +1,4 @@
-import os, re, json, wave, socket, subprocess, requests
+import os, re, json, wave, math, socket, subprocess, requests
 import numpy as np
 from faster_whisper import WhisperModel
 
@@ -10,10 +10,10 @@ except Exception:
     pass
 
 try:
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
 except ImportError:
     subprocess.run(["pip", "install", "-q", "pillow"], check=True)
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 post_id = os.environ["POST_ID"]
 topic = os.environ.get("TOPIC", "").strip()[:120]
@@ -23,46 +23,17 @@ raw_url = os.environ["RAW_URL"]
 wp_callback = os.environ["WP_CALLBACK"]
 wp_secret = os.environ["WP_SECRET"]
 groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-pixabay_key = os.environ.get("PIXABAY_API_KEY", "").strip()
 gh_token = os.environ["GH_TOKEN"]
 repo = os.environ["REPO_NAME"]
 
 is_long = (video_format == "long")
 W, H = (1920, 1080) if is_long else (1080, 1920)
-broll_w = W
-broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half above head)
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "*/*"
 }
 
-def parse_explicit_broll_cues(text):
-    tokens = re.split(r"(\[BROLL\s*:\s*[^\]]+\])", text, flags=re.IGNORECASE)
-    cues = []
-    plain = re.sub(r"\[BROLL\s*:\s*[^\]]+\]", "", text, flags=re.IGNORECASE)
-    total_chars = max(1, len(plain))
-    char_cursor = 0
-    pending_query = None
-
-    for tok in tokens:
-        m = re.match(r"^\[BROLL\s*:\s*([^\]]+)\]$", tok.strip(), flags=re.IGNORECASE)
-        if m:
-            if pending_query is not None:
-                cues.append({"query": pending_query, "cue_text": "", "rel_pos": min(0.92, max(0.05, char_cursor / total_chars))})
-            pending_query = m.group(1).strip()
-        else:
-            clean_part = tok.strip()
-            if pending_query is not None:
-                cues.append({"query": pending_query, "cue_text": clean_part[:220], "rel_pos": min(0.92, max(0.05, char_cursor / total_chars))})
-                pending_query = None
-            char_cursor += len(clean_part)
-
-    if pending_query is not None:
-        cues.append({"query": pending_query, "cue_text": "", "rel_pos": 0.85})
-    return cues
-
-explicit_cues = parse_explicit_broll_cues(raw_script_text)
 clean_script_text = re.sub(r"\[BROLL\s*:\s*[^\]]+\]", " ", raw_script_text, flags=re.IGNORECASE)
 clean_script_text = re.sub(r"\s+", " ", clean_script_text).strip()
 
@@ -74,9 +45,36 @@ raw_file = f"raw_{post_id}.mp4"
 cfr_file = f"cfr_{post_id}.mp4"
 tight_video = f"tight_{post_id}.mp4"
 tight_wav = f"tight_audio_{post_id}.wav"
-srt_file = f"subs_{post_id}.srt"
-broll_composed = f"broll_{post_id}.mp4"
+ass_file = f"subs_{post_id}.ass"
+composed_video = f"comp_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
+
+# Font Loader
+FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+FONT_MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
+
+def get_font(size, bold=True, mono=False):
+    path = FONT_MONO if mono else (FONT_BOLD if bold else FONT_REG)
+    try:
+        return ImageFont.truetype(path, size)
+    except Exception:
+        return ImageFont.load_default()
+
+def wrap_lines(draw, text, font, max_w):
+    words = text.split()
+    lines, cur = [], []
+    for w in words:
+        test = " ".join(cur + [w])
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if (bbox[2] - bbox[0]) <= max_w or not cur:
+            cur.append(w)
+        else:
+            lines.append(" ".join(cur))
+            cur = [w]
+    if cur:
+        lines.append(" ".join(cur))
+    return lines
 
 # 1. Download Raw Video over IPv4
 print(f"1. Downloading raw video ({video_format.upper()} {W}x{H})...")
@@ -94,11 +92,7 @@ except Exception as dl_err:
     print("Python download warning, trying curl -4:", dl_err)
 
 if not downloaded:
-    subprocess.run([
-        "curl", "-4", "-fSL", "--retry", "3",
-        "-A", BROWSER_HEADERS["User-Agent"],
-        "-o", raw_file, raw_url
-    ], check=True)
+    subprocess.run(["curl", "-4", "-fSL", "--retry", "3", "-A", BROWSER_HEADERS["User-Agent"], "-o", raw_file, raw_url], check=True)
 
 if not os.path.exists(raw_file) or os.path.getsize(raw_file) < 10000:
     raise RuntimeError("Failed to download raw video file.")
@@ -116,21 +110,17 @@ dur_cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", 
 raw_duration = float(subprocess.check_output(dur_cmd).decode().strip())
 print(f"Original duration: {raw_duration:.2f}s")
 
-# 2. Waveform-Based Jump-Cut: Remove Pauses (>0.35s) & Isolated Fillers (hmm/ahh)
+# 2. Waveform-Based Jump-Cut: Remove Pauses (>0.38s) & Isolated Fillers
 print("2. Removing pauses & isolated fillers...")
 sil_proc = subprocess.run(
-    ["ffmpeg", "-i", cfr_file, "-af", "silencedetect=noise=-32dB:d=0.35", "-f", "null", "-"],
+    ["ffmpeg", "-i", cfr_file, "-af", "silencedetect=noise=-32dB:d=0.38", "-f", "null", "-"],
     capture_output=True, text=True
 )
 sil_log = sil_proc.stderr
 sil_starts = [float(m) for m in re.findall(r"silence_start:\s*([0-9.]+)", sil_log)]
 sil_ends = [float(m) for m in re.findall(r"silence_end:\s*([0-9.]+)", sil_log)]
 
-silences = []
-for i, st in enumerate(sil_starts):
-    en = sil_ends[i] if i < len(sil_ends) else raw_duration
-    silences.append((st, en))
-
+silences = [(st, sil_ends[i] if i < len(sil_ends) else raw_duration) for i, st in enumerate(sil_starts)]
 speech_blocks = []
 cursor = 0.0
 for st, en in silences:
@@ -142,8 +132,7 @@ if cursor < raw_duration - 0.05:
 
 clean_blocks = []
 for idx, (st, en) in enumerate(speech_blocks):
-    seg_len = en - st
-    if seg_len < 0.36 and 0 < idx < len(speech_blocks) - 1:
+    if (en - st) < 0.36 and 0 < idx < len(speech_blocks) - 1:
         continue
     if not clean_blocks:
         clean_blocks.append([st, en])
@@ -152,16 +141,14 @@ for idx, (st, en) in enumerate(speech_blocks):
     else:
         clean_blocks.append([st, en])
 
-if 1 <= len(clean_blocks) <= 60:
-    print(f"Jump-cutting into {len(clean_blocks)} speech segments...")
-    fc_lines = []
-    concat_in = []
+if 1 <= len(clean_blocks) <= 65:
+    print(f"Jump-cutting into {len(clean_blocks)} tight segments...")
+    fc_lines, concat_in = [], []
     for idx, (st, en) in enumerate(clean_blocks):
         fc_lines.append(f"[0:v]trim=start={st:.3f}:end={en:.3f},setpts=PTS-STARTPTS[v{idx}];")
         fc_lines.append(f"[0:a]atrim=start={st:.3f}:end={en:.3f},asetpts=PTS-STARTPTS[a{idx}];")
         concat_in.append(f"[v{idx}][a{idx}]")
     fc_lines.append(f"{''.join(concat_in)}concat=n={len(clean_blocks)}:v=1:a=1[outv][outa]")
-
     subprocess.run([
         "ffmpeg", "-y", "-i", cfr_file,
         "-filter_complex", "".join(fc_lines),
@@ -177,26 +164,29 @@ dur_cmd2 = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
 duration = float(subprocess.check_output(dur_cmd2).decode().strip())
 print(f"Tightened duration: {duration:.2f}s")
 
-# 3. Fast English Transcription + Groq Script-Aware Polish
-print("3. Transcribing & translating speech into English...")
+# 3. Complete Speech Transcription & Translation (Fixes 0:28-0:56 missing caption gap)
+print("3. Transcribing full audio (0:00 to end)...")
 subprocess.run(["ffmpeg", "-y", "-i", tight_video, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tight_wav], check=True)
 with wave.open(tight_wav, "rb") as wf:
     frames = wf.readframes(wf.getnframes())
     tight_audio_np = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
 
-model = WhisperModel("base", device="cpu", compute_type="int8")
+model = WhisperModel("small", device="cpu", compute_type="int8")
 raw_segs, _ = model.transcribe(
     tight_audio_np,
     task="translate",
-    beam_size=2,
-    vad_filter=False,
-    condition_on_previous_text=False
+    beam_size=3,
+    vad_filter=True,
+    vad_parameters=dict(min_silence_duration_ms=400),
+    condition_on_previous_text=True
 )
-segments = [s for s in raw_segs if s.text.strip()]
+segments = [{"start": float(s.start), "end": float(s.end), "text": s.text.strip()} for s in raw_segs if s.text.strip()]
+print(f"Whisper captured {len(segments)} segments.")
 
+# Polish all segments into crisp English using Script Reference
 if groq_key and len(segments) > 0:
     try:
-        seg_payload = [{"id": i, "text": s.text.strip()} for i, s in enumerate(segments)]
+        seg_payload = [{"id": i, "text": s["text"]} for i, s in enumerate(segments)]
         tr_res = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
@@ -206,20 +196,20 @@ if groq_key and len(segments) > 0:
                     {
                         "role": "system",
                         "content": (
-                            "Convert every subtitle segment's 'text' into clean, natural English "
-                            "(fixing any Hindi/Hinglish words or phonetic errors using the Script Reference if provided — e.g. 'arabon' means 'billions', not 'Arab'). "
+                            "Convert every subtitle segment's 'text' into clean, accurate, natural English "
+                            "(using Script Reference to fix numbers, technical terms, or Hindi/Urdu words). "
                             "Keep the exact same 'id' numbers and concise length. "
                             "Return ONLY a valid JSON array: [{\"id\": 0, \"text\": \"...\"}]"
                         )
                     },
                     {
                         "role": "user",
-                        "content": f"Topic: {effective_topic}\nScript Reference: {effective_script[:1200]}\n\nSegments:\n{json.dumps(seg_payload)}"
+                        "content": f"Topic: {effective_topic}\nScript Reference: {effective_script[:1500]}\n\nSegments:\n{json.dumps(seg_payload)}"
                     }
                 ],
                 "temperature": 0.1
             },
-            timeout=15
+            timeout=18
         )
         tr_json = tr_res.json()
         if "choices" in tr_json:
@@ -227,483 +217,482 @@ if groq_key and len(segments) > 0:
             s_i, e_i = raw_out.find("["), raw_out.rfind("]") + 1
             if s_i != -1 and e_i != -1:
                 cleaned_list = json.loads(raw_out[s_i:e_i])
-                id_map = {item["id"]: str(item["text"]).strip() for item in cleaned_list if isinstance(item, dict) and "id" in item}
+                id_map = {int(item["id"]): str(item["text"]).strip() for item in cleaned_list if isinstance(item, dict) and "id" in item}
                 for i, s in enumerate(segments):
                     if i in id_map and id_map[i]:
-                        s.text = id_map[i]
+                        s["text"] = id_map[i]
     except Exception as e:
         print("Caption polish fallback:", e)
 
-full_spoken_transcript = " ".join(s.text.strip() for s in segments).strip()
-print("Spoken English Transcript:", full_spoken_transcript[:300])
+full_spoken_transcript = " ".join(s["text"] for s in segments).strip()
+print("Full English Transcript:", full_spoken_transcript[:350])
 
-def fmt_time(sec):
+# 4. Creators-Suite Motion-Graphic Timeline Planner (Groq AI)
+print("4. Planning Creators-Suite motion-graphic scenes...")
+
+def build_default_scenes(dur, topic_str, segs):
+    # Dynamic cadence: Hook (full) -> Split Browser -> Kinetic Full -> Split Flow -> Dark Terminal -> Split Stat -> CTA (full)
+    plan = []
+    if dur <= 12:
+        return [{"start": 0.0, "end": dur, "mode": "split_card", "title": topic_str or "AI INSIGHT", "subtitle": "Key Takeaway", "items": ["Step 1", "Step 2"]}]
+
+    t = 0.0
+    plan.append({"start": 0.0, "end": min(2.8, dur), "mode": "fullscreen_speaker", "title": "", "subtitle": "", "items": []})
+    t = min(2.8, dur)
+
+    templates = [
+        {"mode": "split_card", "title": topic_str[:26] or "Key Concept", "subtitle": "How it actually works", "items": []},
+        {"mode": "fullscreen_kinetic", "title": "REAL DATA", "subtitle": "THE TRUTH", "items": []},
+        {"mode": "split_flow", "title": "Process", "subtitle": "", "items": ["Input", "AI Engine", "Result"]},
+        {"mode": "terminal_dark", "title": "KEY METRICS", "subtitle": "", "items": ["> Analyzing data...", "> Verified facts"]},
+        {"mode": "split_card", "title": "Big Impact", "subtitle": "Why this matters now", "items": []}
+    ]
+    idx = 0
+    while t < dur - 3.5:
+        tpl = templates[idx % len(templates)]
+        step = 2.2 if tpl["mode"] == "fullscreen_kinetic" else 4.5
+        en = min(dur - 3.0, t + step)
+        if en - t >= 1.2:
+            plan.append({
+                "start": round(t, 2),
+                "end": round(en, 2),
+                "mode": tpl["mode"],
+                "title": tpl["title"],
+                "subtitle": tpl["subtitle"],
+                "items": tpl["items"]
+            })
+        t = en
+        idx += 1
+
+    if t < dur:
+        plan.append({"start": round(t, 2), "end": round(dur, 2), "mode": "fullscreen_speaker", "title": "", "subtitle": "", "items": []})
+    return plan
+
+scene_plan = build_default_scenes(duration, effective_topic, segments)
+
+if groq_key and duration >= 10:
+    try:
+        timed_dialogue = "\n".join([f"[{s['start']:.1f}s - {s['end']:.1f}s]: {s['text']}" for s in segments])
+        groq_res = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            f"You are a viral SaaS/explainer motion-graphics video editor (Creators Suite style) editing a {duration:.1f}-second video.\n"
+                            f"Topic: {effective_topic or 'Infer from dialogue'}\n"
+                            f"Script Reference: {effective_script[:1200]}\n\n"
+                            "Design a sequence of visual scenes covering 0.0s to the end without gaps. Mix these 5 modes dynamically like a high-retention tech/educational video:\n"
+                            "1) 'fullscreen_speaker': Full-screen speaker close-up (use for the first 2.5s hook and the final 3-4s CTA).\n"
+                            "2) 'split_card': Clean light grid background with a crisp browser/stat card in the graphic zone + framed speaker. Put the exact stat, number, or core point from that moment in 'title' (max 4 words, e.g. '0.24 Wh & 0.26 ml') and 'subtitle' (max 6 words, e.g. 'Only 5 drops of water').\n"
+                            "3) 'split_flow': Clean light grid background showing 2 or 3 connected step cards in 'items' (e.g. [\"1 Prompt\", \"0.26 ml Water\"] or [\"Plain Idea\", \"Live App\", \"Demo\"]) + framed speaker.\n"
+                            "4) 'fullscreen_kinetic': 2-second full-screen bold typography pattern interrupt (use 1-2 times in the middle for punchy emphasis). Put 2 words in 'title' (black) and 2 words in 'subtitle' (blue).\n"
+                            "5) 'terminal_dark': Dark blurred speaker background with a sleek dark code/data terminal card in the center. Put header in 'title' and 2-3 short lines in 'items' (e.g. [\"> GPT-4 Annual Water\", \"> 1.2 Million People\", \"> Data Center Cooling\"]).\n\n"
+                            "Return ONLY a valid JSON array of scene objects: [{\"start\": 0.0, \"end\": 2.6, \"mode\": \"fullscreen_speaker\", \"title\": \"\", \"subtitle\": \"\", \"items\": []}]"
+                        )
+                    },
+                    {"role": "user", "content": f"Timed Spoken Dialogue:\n{timed_dialogue}"}
+                ],
+                "temperature": 0.2
+            },
+            timeout=20
+        )
+        res_json = groq_res.json()
+        if "choices" in res_json:
+            raw_plan = res_json["choices"][0]["message"]["content"].strip()
+            s_i, e_i = raw_plan.find("["), raw_plan.rfind("]") + 1
+            if s_i != -1 and e_i != -1:
+                parsed_plan = json.loads(raw_plan[s_i:e_i])
+                if isinstance(parsed_plan, list) and len(parsed_plan) >= 2:
+                    sanitized = []
+                    cursor_t = 0.0
+                    for item in parsed_plan:
+                        if not isinstance(item, dict):
+                            continue
+                        en_t = min(duration, float(item.get("end", cursor_t + 3.0)))
+                        if en_t <= cursor_t + 0.4:
+                            continue
+                        mode = str(item.get("mode", "split_card")).strip()
+                        if mode not in {"fullscreen_speaker", "split_card", "split_flow", "fullscreen_kinetic", "terminal_dark"}:
+                            mode = "split_card"
+                        sanitized.append({
+                            "start": round(cursor_t, 2),
+                            "end": round(en_t, 2),
+                            "mode": mode,
+                            "title": str(item.get("title", "")).strip()[:36],
+                            "subtitle": str(item.get("subtitle", "")).strip()[:48],
+                            "items": [str(x).strip()[:32] for x in (item.get("items") or [])[:3]]
+                        })
+                        cursor_t = en_t
+                    if cursor_t < duration - 0.3:
+                        sanitized.append({
+                            "start": round(cursor_t, 2),
+                            "end": round(duration, 2),
+                            "mode": "fullscreen_speaker",
+                            "title": "", "subtitle": "", "items": []
+                        })
+                    elif sanitized:
+                        sanitized[-1]["end"] = round(duration, 2)
+                    if sanitized:
+                        scene_plan = sanitized
+                        print(f"Groq generated {len(scene_plan)} custom Creators-Suite scenes.")
+    except Exception as e:
+        print("Groq scene planner fallback:", e)
+
+for i, sc in enumerate(scene_plan):
+    print(f"  Scene {i+1} [{sc['start']}s-{sc['end']}s] ({sc['mode']}): '{sc['title']}' | '{sc['subtitle']}' | {sc['items']}")
+
+# 5. Pillow Motion-Graphic Card & Grid Renderer (Creators Suite Aesthetic)
+def create_grid_canvas():
+    img = Image.new("RGB", (W, H), color=(244, 244, 240))  # #F4F4F0 off-white grid
+    draw = ImageDraw.Draw(img)
+    grid_step = 64
+    line_col = (228, 228, 222)
+    for x in range(0, W, grid_step):
+        draw.line([(x, 0), (x, H)], fill=line_col, width=2)
+    for y in range(0, H, grid_step):
+        draw.line([(0, y), (W, y)], fill=line_col, width=2)
+    # Subtle architectural guide arcs like video_1.mp4
+    draw.arc([-int(W * 0.3), int(H * 0.05), int(W * 1.1), int(H * 0.65)], start=190, end=350, fill=(218, 218, 212), width=2)
+    return img
+
+def draw_blue_selection_box(draw, x1, y1, x2, y2, fill_color=(255, 255, 255), border_w=4):
+    # Subtle drop shadow
+    draw.rounded_rectangle([x1 + 6, y1 + 10, x2 + 6, y2 + 10], radius=18, fill=(215, 218, 225))
+    draw.rounded_rectangle([x1, y1, x2, y2], radius=18, fill=fill_color, outline=(37, 99, 235), width=border_w)
+    # Corner anchor squares (exact Creators Suite / Figma frame handles)
+    hs = 12
+    for cx, cy in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)]:
+        draw.rectangle([cx - hs // 2, cy - hs // 2, cx + hs // 2, cy + hs // 2], fill=(255, 255, 255), outline=(37, 99, 235), width=3)
+
+def draw_cursor_arrow(draw, x, y):
+    pts = [(x, y), (x, y + 34), (x + 9, y + 26), (x + 16, y + 40), (x + 22, y + 37), (x + 15, y + 23), (x + 26, y + 23)]
+    draw.polygon(pts, fill=(17, 24, 39), outline=(255, 255, 255))
+
+def render_graphic_overlay_png(sc, idx):
+    png_path = f"gfx_{idx}.png"
+    mode = sc["mode"]
+    title = sc["title"] or effective_topic or "Key Insight"
+    subtitle = sc["subtitle"]
+    items = sc["items"]
+
+    # Define Graphic Zone & Speaker Frame Coordinates
+    if is_long:
+        gx1, gy1, gx2, gy2 = 60, 120, 1080, 880
+        sx1, sy1, sx2, sy2 = 1130, 120, 1860, 880
+    else:
+        gx1, gy1, gx2, gy2 = 80, 90, 1000, 910
+        sx1, sy1, sx2, sy2 = 110, 1050, 970, 1865
+
+    if mode == "fullscreen_kinetic":
+        img = create_grid_canvas()
+        draw = ImageDraw.Draw(img)
+        f_top = get_font(62 if is_long else 58, bold=True)
+        f_main = get_font(104 if is_long else 96, bold=True)
+
+        top_txt = (title or "KEY INSIGHT").upper()
+        main_txt = (subtitle or "THE REAL DATA").upper()
+
+        top_lines = wrap_lines(draw, top_txt, f_top, W - 140)
+        main_lines = wrap_lines(draw, main_txt, f_main, W - 140)
+
+        total_h = len(top_lines) * 76 + len(main_lines) * 114 + 30
+        cur_y = (H - total_h) // 2
+        for line in top_lines:
+            bb = draw.textbbox((0, 0), line, font=f_top)
+            draw.text(((W - (bb[2] - bb[0])) // 2, cur_y), line, fill=(17, 24, 39), font=f_top)
+            cur_y += 76
+        cur_y += 20
+        for line in main_lines:
+            bb = draw.textbbox((0, 0), line, font=f_main)
+            draw.text(((W - (bb[2] - bb[0])) // 2, cur_y), line, fill=(37, 99, 235), font=f_main)
+            cur_y += 114
+        img.save(png_path)
+        return png_path, None
+
+    if mode == "terminal_dark":
+        # Transparent PNG with dark sleek code/data card centered
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        cw = 1100 if is_long else 900
+        ch = 440 if is_long else 460
+        cx1 = (W - cw) // 2
+        cy1 = (H - ch) // 2 - (40 if not is_long else 20)
+        cx2, cy2 = cx1 + cw, cy1 + ch
+
+        draw.rounded_rectangle([cx1, cy1, cx2, cy2], radius=22, fill=(17, 24, 39, 245), outline=(59, 130, 246, 255), width=4)
+        # Window dots
+        for di, dcol in enumerate([(239, 68, 68), (245, 158, 11), (34, 197, 94)]):
+            draw.ellipse([cx1 + 26 + di * 26, cy1 + 22, cx1 + 42 + di * 26, cy1 + 38], fill=dcol)
+
+        f_hdr = get_font(34, bold=True, mono=True)
+        f_line = get_font(38 if is_long else 36, bold=True, mono=True)
+        draw.text((cx1 + 120, cy1 + 16), f"# {title[:28]}", fill=(148, 163, 184), font=f_hdr)
+        draw.line([(cx1 + 20, cy1 + 62), (cx2 - 20, cy1 + 62)], fill=(51, 65, 85), width=2)
+
+        term_lines = items if items else [f"> {title}", f"> {subtitle or 'Verified Analysis'}"]
+        ty = cy1 + 95
+        for tl in term_lines[:3]:
+            clean_tl = tl if tl.startswith(">") else f"> {tl}"
+            for wl in wrap_lines(draw, clean_tl, f_line, cw - 70)[:2]:
+                draw.text((cx1 + 36, ty), wl, fill=(96, 165, 250), font=f_line)
+                ty += 56
+            ty += 12
+        img.save(png_path)
+        return png_path, None
+
+    # Split-Screen Modes ('split_card' or 'split_flow')
+    img = create_grid_canvas()
+    draw = ImageDraw.Draw(img)
+
+    if mode == "split_flow" and len(items) >= 2:
+        # Top section header
+        f_sec = get_font(44, bold=True)
+        sec_title = title[:28]
+        bb = draw.textbbox((0, 0), sec_title, font=f_sec)
+        draw.text(((gx1 + gx2 - (bb[2] - bb[0])) // 2, gy1 + 35), sec_title, fill=(17, 24, 39), font=f_sec)
+
+        n_cards = min(3, len(items))
+        gap = 46
+        total_w = gx2 - gx1 - 40
+        card_w = (total_w - gap * (n_cards - 1)) // n_cards
+        card_h = 340
+        cy1 = gy1 + 150
+        cy2 = cy1 + card_h
+        f_item = get_font(34 if n_cards == 3 else 40, bold=True)
+
+        for ci in range(n_cards):
+            bx1 = gx1 + 20 + ci * (card_w + gap)
+            bx2 = bx1 + card_w
+            is_active = (ci == n_cards - 1)
+            draw.rounded_rectangle(
+                [bx1, cy1, bx2, cy2],
+                radius=24,
+                fill=(255, 255, 255),
+                outline=(37, 99, 235) if is_active else (203, 213, 225),
+                width=4 if is_active else 2
+            )
+            # Blue rounded icon badge inside card
+            ic_sz = 96
+            ic_x1 = (bx1 + bx2 - ic_sz) // 2
+            ic_y1 = cy1 + 48
+            draw.rounded_rectangle([ic_x1, ic_y1, ic_x1 + ic_sz, ic_y1 + ic_sz], radius=22, fill=(37, 99, 235))
+            num_txt = f"0{ci + 1}"
+            f_num = get_font(38, bold=True)
+            nb = draw.textbbox((0, 0), num_txt, font=f_num)
+            draw.text(((bx1 + bx2 - (nb[2] - nb[0])) // 2, ic_y1 + 25), num_txt, fill=(255, 255, 255), font=f_num)
+
+            # Label below icon
+            lbl_lines = wrap_lines(draw, items[ci], f_item, card_w - 28)
+            ly = ic_y1 + ic_sz + 36
+            for ll in lbl_lines[:2]:
+                lb = draw.textbbox((0, 0), ll, font=f_item)
+                draw.text(((bx1 + bx2 - (lb[2] - lb[0])) // 2, ly), ll, fill=(17, 24, 39), font=f_item)
+                ly += 44
+
+            # Arrow between cards
+            if ci < n_cards - 1:
+                ax1 = bx2 + 8
+                ax2 = bx2 + gap - 8
+                ay = (cy1 + cy2) // 2
+                draw.line([(ax1, ay), (ax2, ay)], fill=(17, 24, 39), width=4)
+                draw.polygon([(ax2, ay), (ax2 - 12, ay - 9), (ax2 - 12, ay + 9)], fill=(17, 24, 39))
+    else:
+        # Mode: 'split_card' (Clean Browser / Stat Window with Blue Selection Box & Cursor)
+        card_x1, card_y1 = gx1 + 30, gy1 + 80
+        card_x2, card_y2 = gx2 - 30, gy2 - 90
+        draw_blue_selection_box(draw, card_x1, card_y1, card_x2, card_y2, fill_color=(255, 255, 255), border_w=4)
+
+        # Top macOS browser bar
+        for di, dcol in enumerate([(239, 68, 68), (245, 158, 11), (34, 197, 94)]):
+            draw.ellipse([card_x1 + 28 + di * 26, card_y1 + 24, card_x1 + 44 + di * 26, card_y1 + 40], fill=dcol)
+        draw.line([(card_x1, card_y1 + 62), (card_x2, card_y1 + 62)], fill=(226, 232, 240), width=2)
+
+        f_big = get_font(64 if is_long else 60, bold=True)
+        f_sub = get_font(38 if is_long else 36, bold=False)
+
+        t_lines = wrap_lines(draw, title, f_big, (card_x2 - card_x1) - 80)
+        ty = card_y1 + 115
+        for tl in t_lines[:2]:
+            draw.text((card_x1 + 44, ty), tl, fill=(17, 24, 39), font=f_big)
+            ty += 76
+
+        if subtitle:
+            ty += 12
+            s_lines = wrap_lines(draw, subtitle, f_sub, (card_x2 - card_x1) - 80)
+            for sl in s_lines[:2]:
+                draw.text((card_x1 + 44, ty), sl, fill=(71, 85, 105), font=f_sub)
+                ty += 48
+
+        # Decorative clean UI skeleton bars + blue pill badge at bottom of card
+        pill_y = card_y2 - 96
+        draw.rounded_rectangle([card_x1 + 44, pill_y, card_x1 + 270, pill_y + 54], radius=14, fill=(37, 99, 235))
+        f_btn = get_font(26, bold=True)
+        draw.text((card_x1 + 74, pill_y + 13), "VERIFIED DATA", fill=(255, 255, 255), font=f_btn)
+        draw_cursor_arrow(draw, card_x2 - 36, card_y2 - 28)
+
+    # Draw Blue Selection Frame Around Speaker Box Area
+    draw_blue_selection_box(draw, sx1, sy1, sx2, sy2, fill_color=(15, 23, 42), border_w=5)
+    img.save(png_path)
+    return png_path, (sx1, sy1, sx2 - sx1, sy2 - sy1)
+
+# 6. Render Each Scene Segment & Concatenate Cleanly
+print("5. Rendering Creators-Suite motion-graphic segments...")
+seg_files = []
+for idx, sc in enumerate(scene_plan):
+    st, en, mode = sc["start"], sc["end"], sc["mode"]
+    seg_dur = round(en - st, 3)
+    if seg_dur <= 0.1:
+        continue
+    seg_out = f"seg_{idx}.mp4"
+
+    if mode == "fullscreen_speaker":
+        subprocess.run([
+            "ffmpeg", "-y", "-ss", str(st), "-t", str(seg_dur), "-i", tight_video,
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "128k", seg_out
+        ], check=True)
+    else:
+        png_path, spk_rect = render_graphic_overlay_png(sc, idx)
+        if mode == "fullscreen_kinetic":
+            subprocess.run([
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(seg_dur), "-i", tight_video,
+                "-loop", "1", "-t", str(seg_dur), "-i", png_path,
+                "-filter_complex", "[1:v][0:v]scale2ref[bg][ref];[bg]format=yuv420p[outv]",
+                "-map", "[outv]", "-map", "0:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "128k", seg_out
+            ], check=True)
+        elif mode == "terminal_dark":
+            subprocess.run([
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(seg_dur), "-i", tight_video,
+                "-loop", "1", "-t", str(seg_dur), "-i", png_path,
+                "-filter_complex", "[0:v]boxblur=24:4,eq=brightness=-0.28[bg];[bg][1:v]overlay=0:0,format=yuv420p[outv]",
+                "-map", "[outv]", "-map", "0:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "128k", seg_out
+            ], check=True)
+        else:
+            # Split-screen: Place speaker cleanly inside the blue-bordered frame on top of the grid canvas
+            sx, sy, sw, sh = spk_rect
+            pad = 6
+            ix, iy, iw, ih = sx + pad, sy + pad, sw - pad * 2, sh - pad * 2
+            subprocess.run([
+                "ffmpeg", "-y", "-ss", str(st), "-t", str(seg_dur), "-i", tight_video,
+                "-loop", "1", "-t", str(seg_dur), "-i", png_path,
+                "-filter_complex", (
+                    f"[0:v]scale={iw}:{ih}:force_original_aspect_ratio=increase,crop={iw}:{ih}[spk];"
+                    f"[1:v][spk]overlay={ix}:{iy},format=yuv420p[outv]"
+                ),
+                "-map", "[outv]", "-map", "0:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
+                "-c:a", "aac", "-b:a", "128k", seg_out
+            ], check=True)
+
+    seg_files.append(seg_out)
+
+concat_list = f"concat_{post_id}.txt"
+with open(concat_list, "w") as cf:
+    for sf in seg_files:
+        cf.write(f"file '{sf}'\n")
+
+subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list, "-c", "copy", composed_video], check=True)
+
+# 7. Generate Pixel-Exact ASS Subtitles (Clean Typography + Blue Keyword Highlights on Divider)
+print("6. Generating clean ASS subtitles with blue keyword highlights...")
+
+def ass_time(sec):
     h = int(sec // 3600)
     m = int((sec % 3600) // 60)
     s = int(sec % 60)
-    ms = int((sec - int(sec)) * 1000)
-    return f"{h:02}:{m:02}:{s:02},{ms:03}"
+    cs = int((sec - int(sec)) * 100)
+    return f"{h}:{m:02}:{s:02}.{cs:02}"
 
-caption_chunks = []
+def get_scene_mode_at(t_mid):
+    for sc in scene_plan:
+        if sc["start"] <= t_mid <= sc["end"]:
+            return sc["mode"]
+    return "fullscreen_speaker"
+
+def style_caption_words(words_list, is_light_bg):
+    # Highlight the longest meaningful word in Royal Blue (#2563EB -> BGR &HEB6325&) or Sky Blue (#38BDF8 -> &HF8BD38&)
+    blue_tag = r"{\c&HEB6325&}" if is_light_bg else r"{\c&HF8BD38&}"
+    base_tag = r"{\c&H271811&}" if is_light_bg else r"{\c&HFFFFFF&}"
+    best_i = -1
+    best_len = 3
+    for i, w in enumerate(words_list):
+        cw = re.sub(r"[^A-Za-z0-9]", "", w)
+        if len(cw) > best_len:
+            best_len = len(cw)
+            best_i = i
+    out_parts = []
+    for i, w in enumerate(words_list):
+        if i == best_i:
+            out_parts.append(f"{blue_tag}{w}{base_tag}")
+        else:
+            out_parts.append(w)
+    return " ".join(out_parts)
+
+margin_split = 85 if is_long else 912
+margin_full = 85 if is_long else 260
+font_sz = 54 if is_long else 60
+
+ass_header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {W}
+PlayResY: {H}
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: SplitLight,DejaVu Sans,{font_sz},&H00271811,&H00EB6325,&H00F0F4F4,&H00000000,-1,0,0,0,100,100,0,0,1,3,0,2,40,40,{margin_split},1
+Style: FullDark,DejaVu Sans,{font_sz},&H00FFFFFF,&H00F8BD38,&H00111111,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,{margin_full},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+ass_events = []
 for seg in segments:
-    clean_words = [w for w in seg.text.strip().split() if w.lower() not in {"uh", "um", "hmm", "ah", "er"}]
+    clean_words = [w for w in seg["text"].split() if w.lower() not in {"uh", "um", "hmm", "ah", "er"}]
     if not clean_words:
         continue
     total_w = len(clean_words)
-    seg_dur = max(0.3, seg.end - seg.start)
+    seg_dur = max(0.3, seg["end"] - seg["start"])
     for i in range(0, total_w, 3):
-        chunk_words = clean_words[i:i+3]
-        txt = " ".join(chunk_words).upper()
-        st = seg.start + (i / total_w) * seg_dur
-        en = seg.start + (min(total_w, i + 3) / total_w) * seg_dur
-        if en > st + 0.08:
-            caption_chunks.append((st, en, txt))
-
-with open(srt_file, "w", encoding="utf-8") as srt:
-    for i, (st, en, txt) in enumerate(caption_chunks, start=1):
-        srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
-
-# 4. Topic-Locked Scene & B-Roll Planner (Ignores passing examples/analogies)
-def universal_keyword_fallback(text_snippet, fallback_topic):
-    stop = {
-        "this", "that", "with", "from", "have", "what", "when", "where", "which", "their",
-        "about", "there", "these", "those", "would", "could", "should", "into", "just",
-        "like", "know", "your", "they", "them", "then", "than", "very", "more", "some",
-        "also", "only", "even", "such", "make", "made", "does", "doing", "been", "being",
-        "will", "here", "today", "going", "want", "need", "people", "thing", "things",
-        "world", "home", "house", "video", "watch", "tell", "talk", "talking", "delhi", "india"
-    }
-    src = fallback_topic if len(fallback_topic) >= 4 else text_snippet
-    words = [w for w in re.findall(r"[A-Za-z]{3,}", src) if w.lower() not in stop]
-    q2 = " ".join(words[:2]).lower() if len(words) >= 2 else (words[0].lower() if words else "technology")
-    q1 = words[0].lower() if words else "technology"
-    head = " ".join(words[:3]).upper() if words else "KEY POINT"
-    return q2, q1, [w.lower() for w in words[:5]], head
-
-planned_brolls = []
-dynamic_avoid_words = []
-topic_domain_tags = []
-
-if len(explicit_cues) > 0:
-    print(f"4A. Using {len(explicit_cues)} explicit [BROLL] tags...")
-    cue_times = [round(max(0.8, min(duration - 3.8, c["rel_pos"] * duration)), 2) for c in explicit_cues]
-    if groq_key and len(segments) > 0:
-        try:
-            timed_segs = [{"t": round(s.start, 2), "text": s.text.strip()} for s in segments]
-            cue_list = [{"id": i, "broll": c["query"], "line": c["cue_text"]} for i, c in enumerate(explicit_cues)]
-            align_res = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                json={
-                    "model": "llama-3.1-8b-instant",
-                    "messages": [
-                        {"role": "system", "content": "Match each script cue 'line' to the timestamp 't' in Spoken Segments where that idea starts. Return ONLY JSON: [{\"id\": 0, \"start_t\": 3.5}]"},
-                        {"role": "user", "content": f"Spoken Segments:\n{json.dumps(timed_segs)}\n\nScript Cues:\n{json.dumps(cue_list)}"}
-                    ],
-                    "temperature": 0.1
-                },
-                timeout=15
-            )
-            a_json = align_res.json()
-            if "choices" in a_json:
-                raw_a = a_json["choices"][0]["message"]["content"].strip()
-                s_i, e_i = raw_a.find("["), raw_a.rfind("]") + 1
-                if s_i != -1 and e_i != -1:
-                    for item in json.loads(raw_a[s_i:e_i]):
-                        cid, st_val = int(item.get("id", -1)), float(item.get("start_t", -1))
-                        if 0 <= cid < len(cue_times) and 0.0 <= st_val < (duration - 1.0):
-                            cue_times[cid] = round(st_val, 2)
-        except Exception as e:
-            print("Explicit cue alignment fallback:", e)
-
-    last_end = 0.0
-    for idx, c in enumerate(explicit_cues):
-        st = max(cue_times[idx], last_end + 0.4)
-        en = min(duration - 0.3, st + 3.8)
-        if en > st + 0.6:
-            q_clean = c["query"]
-            wq = [w.lower() for w in re.findall(r"[A-Za-z0-9]{3,}", q_clean)]
-            planned_brolls.append({
-                "start": round(st, 2),
-                "end": round(en, 2),
-                "video_2w": q_clean,
-                "video_1w": wq[-1] if wq else q_clean,
-                "req_tags": wq,
-                "headline": q_clean.upper(),
-                "subline": effective_topic.upper()[:28] or "VISUAL CUE"
-            })
-            topic_domain_tags.extend(wq)
-            last_end = en
-    detected_topic = effective_topic or explicit_cues[0]["query"]
-else:
-    print("4B. Topic-Locked Scene Planner (Ignoring passing examples)...")
-    num_clips = max(4, min(6, int(duration // 8)))
-    interval = duration / (num_clips + 0.5)
-    scene_slots = []
-
-    script_words = effective_script.split()
-    chunk_len = max(1, len(script_words) // num_clips) if script_words else 0
-
-    for i in range(num_clips):
-        start_t = round(max(1.0, interval * (i + 0.6) - 1.5), 2)
-        end_t = round(min(duration - 0.5, start_t + 3.7), 2)
-        spoken_window = " ".join(
-            seg.text.strip() for seg in segments
-            if seg.end >= (start_t - 2.2) and seg.start <= (end_t + 2.2)
-        ).strip()
-        script_slice = " ".join(script_words[i * chunk_len : (i + 1) * chunk_len]).strip() if script_words else ""
-        combined_scene = f"Script: {script_slice} | Spoken: {spoken_window}".strip(" |")
-        if not script_slice and not spoken_window:
-            combined_scene = effective_topic or full_spoken_transcript[:220] or "creative story"
-        scene_slots.append({"start": start_t, "end": end_t, "context": combined_scene})
-
-    detected_topic = effective_topic or "technology"
-    for idx, s in enumerate(scene_slots):
-        q2, q1, rtags, head = universal_keyword_fallback(s["context"], effective_topic)
-        planned_brolls.append({
-            "start": s["start"],
-            "end": s["end"],
-            "video_2w": q2,
-            "video_1w": q1,
-            "req_tags": rtags,
-            "headline": head,
-            "subline": q2.upper()
-        })
-        topic_domain_tags.extend(rtags)
-
-    if groq_key:
-        try:
-            scenes_prompt = "\n".join([f"Scene {i+1}: {s['context'][:320]}" for i, s in enumerate(scene_slots)])
-            groq_res = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                json={
-                    "model": "llama-3.1-8b-instant",
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
-                                f"You are a strict topic-locked B-roll director for a {num_clips}-scene video.\n"
-                                f"Title Hint: {effective_topic or 'Infer from script/transcript'}\n"
-                                f"Full Script: {effective_script[:1200]}\n"
-                                f"Full Spoken Transcript: {full_spoken_transcript[:800]}\n\n"
-                                "CRITICAL RULE: Identify the ONE overarching main subject ('detected_topic', e.g. 'artificial intelligence', 'stock trading', 'indian street food'). "
-                                "NEVER search for passing examples, metaphors, city names, or analogies mentioned inside a sentence (for example, if an AI video says 'Suppose you type capital of India Delhi' or 'billions of sentences', DO NOT search for 'Delhi', 'India', 'city', 'street', 'books', or 'mosque' — every scene MUST still depict AI, chatbots, typing prompts, neural networks, or data!).\n\n"
-                                "Return ONLY a valid JSON object:\n"
-                                "{\n"
-                                "  \"detected_topic\": \"2-3 word main subject\",\n"
-                                "  \"topic_tags\": [\"8 lowercase single-word Pixabay tags that strictly belong to this main subject\"],\n"
-                                "  \"avoid_words\": [\"6 lowercase words from passing examples/false matches to block\"],\n"
-                                f"  \"scenes\": [\n"
-                                "    {\n"
-                                "      \"video_2w\": \"2-word stock video query strictly depicting the main subject's concept in this scene\",\n"
-                                "      \"video_1w\": \"single concrete visual noun for the main subject\",\n"
-                                "      \"req_tags\": [\"4 lowercase tags a matching clip MUST have\"],\n"
-                                "      \"headline\": \"2-3 word uppercase takeaway from this scene\"\n"
-                                "    }\n"
-                                "  ]\n"
-                                "}"
-                            )
-                        },
-                        {"role": "user", "content": scenes_prompt}
-                    ],
-                    "temperature": 0.15
-                },
-                timeout=18
-            )
-            res_json = groq_res.json()
-            if "choices" in res_json:
-                raw_kw = res_json["choices"][0]["message"]["content"].strip()
-                s_i, e_i = raw_kw.find("{"), raw_kw.rfind("}") + 1
-                if s_i != -1 and e_i != -1:
-                    parsed = json.loads(raw_kw[s_i:e_i])
-                    if isinstance(parsed, dict):
-                        dt = str(parsed.get("detected_topic", "")).strip()
-                        if dt:
-                            detected_topic = dt
-                        tt = parsed.get("topic_tags", [])
-                        if isinstance(tt, list) and tt:
-                            topic_domain_tags = [str(w).lower().strip() for w in tt if len(str(w).strip()) >= 2]
-                        av = parsed.get("avoid_words", [])
-                        if isinstance(av, list):
-                            dynamic_avoid_words = [str(w).lower().strip() for w in av if str(w).strip()]
-                        sc_list = parsed.get("scenes", [])
-                        for idx in range(min(num_clips, len(sc_list))):
-                            if isinstance(sc_list[idx], dict):
-                                v2 = str(sc_list[idx].get("video_2w", "")).strip()
-                                v1 = str(sc_list[idx].get("video_1w", "")).strip()
-                                rt = sc_list[idx].get("req_tags", [])
-                                hd = str(sc_list[idx].get("headline", "")).strip()
-                                if v2:
-                                    planned_brolls[idx]["video_2w"] = v2
-                                    planned_brolls[idx]["subline"] = v2.upper()
-                                if v1:
-                                    planned_brolls[idx]["video_1w"] = v1
-                                if isinstance(rt, list) and rt:
-                                    planned_brolls[idx]["req_tags"] = [str(x).lower().strip() for x in rt if len(str(x).strip()) >= 2]
-                                if hd:
-                                    planned_brolls[idx]["headline"] = hd
-        except Exception as e:
-            print("Groq planner fallback:", e)
-
-topic_domain_tags = list(set(topic_domain_tags + [w.lower() for w in re.findall(r"[A-Za-z]{2,}", detected_topic)]))
-print(f"Detected Main Topic: '{detected_topic}' | Domain Tags: {topic_domain_tags}")
-for idx, pb in enumerate(planned_brolls):
-    print(f"  Scene {idx+1} ({pb['start']}s-{pb['end']}s): 2w='{pb['video_2w']}' | 1w='{pb['video_1w']}' | card='{pb['headline']}'")
-
-# 5. Strictly Tag-Verified Stock Video / Photo / Pillow Card (Never accepts unverified random clips)
-TECHNICAL_NOISE_WORDS = ("diagram", "chart", "graph", "scheme", "svg", "logo", "icon", "vector", "table", "screenshot", "greenscreen", "template")
-ALL_AVOID_WORDS = tuple(set(TECHNICAL_NOISE_WORDS + tuple(dynamic_avoid_words)))
-used_media_ids = set()
-
-def make_ken_burns_from_image(img_path, out_mp4):
-    subprocess.run([
-        "ffmpeg", "-y", "-loop", "1", "-i", img_path,
-        "-vf", f"scale=1920:-1,zoompan=z='min(zoom+0.002,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=120:s={broll_w}x{broll_h}:fps=30,format=yuv420p",
-        "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", out_mp4
-    ], check=True)
-
-def filter_strict_hits(hits, req_tags):
-    clean = []
-    for h in hits:
-        if h.get("id") in used_media_ids:
+        chunk = clean_words[i:i+3]
+        st = seg["start"] + (i / total_w) * seg_dur
+        en = seg["start"] + (min(total_w, i + 3) / total_w) * seg_dur
+        if en <= st + 0.08:
             continue
-        tags_str = h.get("tags", "").lower()
-        if any(bad in tags_str for bad in ALL_AVOID_WORDS):
-            continue
-        clean.append(h)
+        mid_t = (st + en) / 2.0
+        sc_mode = get_scene_mode_at(mid_t)
+        if sc_mode == "fullscreen_kinetic":
+            continue  # Kinetic full-screen text already fills the screen cleanly
+        is_light = sc_mode in ("split_card", "split_flow")
+        st_name = "SplitLight" if is_light else "FullDark"
+        formatted_txt = style_caption_words(chunk, is_light)
+        ass_events.append(f"Dialogue: 0,{ass_time(st)},{ass_time(en)},{st_name},,0,0,0,,{formatted_txt}")
 
-    if not clean:
-        return []
+with open(ass_file, "w", encoding="utf-8") as af:
+    af.write(ass_header + "\n".join(ass_events) + "\n")
 
-    # 1. Must match scene-specific required tags
-    if req_tags:
-        scene_matched = [h for h in clean if any(rt in h.get("tags", "").lower() for rt in req_tags)]
-        if scene_matched:
-            return scene_matched
+# 8. Burn ASS Captions + Loudness Mastering
+print("7. Burning captions & exporting final MP4...")
+subprocess.run([
+    "ffmpeg", "-y", "-i", composed_video,
+    "-vf", f"ass={ass_file}",
+    "-af", "loudnorm",
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+    "-c:a", "aac", "-b:a", "128k",
+    out_file
+], check=True)
 
-    # 2. Or must match overall locked topic domain tags
-    if topic_domain_tags:
-        domain_matched = [h for h in clean if any(dt in h.get("tags", "").lower() for dt in topic_domain_tags)]
-        if domain_matched:
-            return domain_matched
-
-    # 3. Never return unverified off-topic hits
-    return []
-
-def try_pixabay_video(query, req_tags, idx, out_mp4):
-    if not pixabay_key or not query:
-        return False
-    raw_vid = f"dl_vid_{idx}.mp4"
-    try:
-        px = requests.get(
-            "https://pixabay.com/api/videos/",
-            headers=BROWSER_HEADERS,
-            params={"key": pixabay_key, "q": query, "safesearch": "true", "per_page": 15},
-            timeout=15
-        )
-        if px.status_code != 200:
-            return False
-        hits = filter_strict_hits(px.json().get("hits", []), req_tags)
-        if hits:
-            pick = hits[0]
-            vids = pick.get("videos", {})
-            link = (
-                vids.get("medium", {}).get("url")
-                or vids.get("small", {}).get("url")
-                or vids.get("tiny", {}).get("url")
-                or vids.get("large", {}).get("url")
-            )
-            if link:
-                vr = requests.get(link, headers=BROWSER_HEADERS, stream=True, timeout=25)
-                if vr.status_code == 200:
-                    with open(raw_vid, "wb") as bf:
-                        for ch in vr.iter_content(chunk_size=8192):
-                            if ch:
-                                bf.write(ch)
-                    if os.path.getsize(raw_vid) > 40000:
-                        subprocess.run([
-                            "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid,
-                            "-t", "4", "-r", "30",
-                            "-vf", f"scale={broll_w}:{broll_h}:force_original_aspect_ratio=increase,crop={broll_w}:{broll_h},setsar=1,format=yuv420p",
-                            "-an", "-c:v", "libx264", "-preset", "ultrafast", out_mp4
-                        ], check=True)
-                        used_media_ids.add(pick.get("id"))
-                        print(f"  -> Verified Video [{pick.get('tags', '')[:50]}] for '{query}'")
-                        return True
-    except Exception as e:
-        print(f"  Pixabay video skip ({query}):", e)
-    return False
-
-def try_pixabay_photo(query, req_tags, idx, out_mp4):
-    if not pixabay_key or not query:
-        return False
-    raw_img = f"dl_px_{idx}.jpg"
-    try:
-        px_img = requests.get(
-            "https://pixabay.com/api/",
-            headers=BROWSER_HEADERS,
-            params={"key": pixabay_key, "q": query, "image_type": "photo", "safesearch": "true", "per_page": 15},
-            timeout=15
-        )
-        if px_img.status_code == 200:
-            hits = filter_strict_hits(px_img.json().get("hits", []), req_tags)
-            if hits:
-                pick = hits[0]
-                img_url = pick.get("largeImageURL")
-                if img_url:
-                    ir = requests.get(img_url, headers=BROWSER_HEADERS, timeout=15)
-                    if ir.status_code == 200 and len(ir.content) > 25000:
-                        with open(raw_img, "wb") as imf:
-                            imf.write(ir.content)
-                        make_ken_burns_from_image(raw_img, out_mp4)
-                        used_media_ids.add(pick.get("id"))
-                        print(f"  -> Verified Photo [{pick.get('tags', '')[:50]}] for '{query}'")
-                        return True
-    except Exception as e:
-        print(f"  Pixabay photo skip ({query}):", e)
-    return False
-
-def generate_pillow_card_mp4(headline, subline, idx, out_mp4):
-    card_png = f"card_{idx}.png"
-    clean_head = re.sub(r"[^A-Za-z0-9 %$+-]+", "", headline).strip().upper()[:24] or "KEY POINT"
-    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", subline).strip().upper()[:28]
-
-    img = Image.new("RGB", (broll_w, broll_h), color=(9, 13, 22))
-    draw = ImageDraw.Draw(img)
-
-    box_h = 220
-    box_y1 = (broll_h - box_h) // 2
-    box_y2 = box_y1 + box_h
-    draw.rectangle([50, box_y1, broll_w - 50, box_y2], fill=(30, 41, 59))
-    draw.rectangle([50, box_y1, broll_w - 50, box_y1 + 10], fill=(56, 189, 248))
-
-    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    try:
-        head_font = ImageFont.truetype(font_path, 54 if is_long else 46)
-        sub_font = ImageFont.truetype(font_path, 28 if is_long else 24)
-    except Exception:
-        head_font = ImageFont.load_default()
-        sub_font = ImageFont.load_default()
-
-    hb = draw.textbbox((0, 0), clean_head, font=head_font)
-    hw = hb[2] - hb[0]
-    draw.text(((broll_w - hw) // 2, box_y1 + 48), clean_head, fill=(250, 204, 21), font=head_font)
-
-    sb = draw.textbbox((0, 0), clean_sub, font=sub_font)
-    sw = sb[2] - sb[0]
-    draw.text(((broll_w - sw) // 2, box_y1 + 132), clean_sub, fill=(226, 232, 240), font=sub_font)
-
-    img.save(card_png)
-    subprocess.run([
-        "ffmpeg", "-y", "-loop", "1", "-i", card_png,
-        "-t", "4", "-r", "30",
-        "-vf", f"scale={broll_w}:{broll_h},format=yuv420p",
-        "-c:v", "libx264", "-preset", "ultrafast", out_mp4
-    ], check=True)
-    print(f"  -> Generated Topic Takeaway Card: {clean_head}")
-
-def build_broll_clip(pb, idx):
-    final_clip = f"norm_br_{idx}.mp4"
-    v2 = pb["video_2w"]
-    v1 = pb["video_1w"]
-    rtags = pb["req_tags"]
-    headline = pb["headline"]
-    subline = pb["subline"]
-
-    # 1. Scene-specific 2-word verified stock video
-    if try_pixabay_video(v2, rtags, idx, final_clip):
-        return final_clip
-    # 2. Scene-specific 1-word verified stock video
-    if v1.lower() != v2.lower() and try_pixabay_video(v1, rtags, idx, final_clip):
-        return final_clip
-    # 3. Overall locked main topic verified stock video (fetches top 15 distinct clips)
-    if detected_topic.lower() not in (v2.lower(), v1.lower()):
-        if try_pixabay_video(detected_topic, topic_domain_tags, idx, final_clip):
-            return final_clip
-    # 4. Topic-verified photo with Ken Burns motion
-    if try_pixabay_photo(v2, rtags, idx, final_clip) or try_pixabay_photo(detected_topic, topic_domain_tags, idx, final_clip):
-        return final_clip
-
-    # 5. Clean Topic Takeaway Card
-    generate_pillow_card_mp4(headline, subline, idx, final_clip)
-    return final_clip
-
-broll_entries = []
-for idx, pb in enumerate(planned_brolls):
-    try:
-        clip_path = build_broll_clip(pb, idx)
-        if clip_path and os.path.exists(clip_path):
-            broll_entries.append((pb["start"], pb["end"], clip_path))
-    except Exception as e:
-        print(f"  B-roll slot {idx+1} skipped:", e)
-
-# 6. Overlay B-Roll Above Head (Shifts camera down 360px during Short B-roll)
-if len(broll_entries) > 0 and duration >= 5:
-    print(f"5. Overlaying {len(broll_entries)} verified B-roll clips...")
-    inputs = ["-i", tight_video]
-    valid_entries = [(st, en, bf) for st, en, bf in broll_entries if en > st + 0.4]
-    for _, _, bf in valid_entries:
-        inputs.extend(["-i", bf])
-
-    if is_long:
-        filter_parts = []
-        last_label = "0:v"
-        for i, (start_t, end_t, _) in enumerate(valid_entries):
-            filter_parts.append(f"[{i+1}:v]setpts=PTS-STARTPTS+{start_t}/TB[br{i}]")
-            filter_parts.append(f"[{last_label}][br{i}]overlay=0:0:enable='between(t,{start_t},{end_t})'[tmp{i}]")
-            last_label = f"tmp{i}"
-    else:
-        n_valid = len(valid_entries)
-        split_labels = "".join([f"[cam{i}]" for i in range(n_valid)])
-        filter_parts = [f"[0:v]split={n_valid + 1}[base]{split_labels}"]
-        last_label = "base"
-        for i, (start_t, end_t, _) in enumerate(valid_entries):
-            filter_parts.append(f"[{last_label}][cam{i}]overlay=0:360:enable='between(t,{start_t},{end_t})'[sh{i}]")
-            filter_parts.append(f"[{i+1}:v]setpts=PTS-STARTPTS+{start_t}/TB[br{i}]")
-            filter_parts.append(f"[sh{i}][br{i}]overlay=0:0:enable='between(t,{start_t},{end_t})'[tmp{i}]")
-            last_label = f"tmp{i}"
-
-    filter_complex = ";".join(filter_parts)
-    subprocess.run([
-        "ffmpeg", "-y", *inputs,
-        "-filter_complex", filter_complex,
-        "-map", f"[{last_label}]", "-map", "0:a?",
-        "-t", str(duration),
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
-        "-c:a", "aac", broll_composed
-    ], check=True)
-    working_video = broll_composed
-else:
-    working_video = tight_video
-
-# 7. Burn Clean Lower-Third English Captions + Loudness Boost
-print("6. Burning English captions & exporting final MP4...")
-font_size = 13 if is_long else 11
-margin_v = 35 if is_long else 45
-style = f"FontName=DejaVu Sans,FontSize={font_size},Bold=1,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=2,Alignment=2,MarginV={margin_v}"
-
-try:
-    subprocess.run([
-        "ffmpeg", "-y", "-i", working_video,
-        "-vf", f"subtitles={srt_file}:force_style='{style}'",
-        "-af", "loudnorm",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "128k",
-        out_file
-    ], check=True)
-except Exception as sub_err:
-    print("Subtitle filter fallback:", sub_err)
-    subprocess.run([
-        "ffmpeg", "-y", "-i", working_video,
-        "-af", "loudnorm",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "128k",
-        out_file
-    ], check=True)
-
-# 8. Upload Final Video to GitHub Releases
-print("7. Uploading final video to GitHub Releases...")
+# 9. Upload Final Video to GitHub Releases
+print("8. Uploading final video to GitHub Releases...")
 gh_headers = {"Authorization": f"token {gh_token}", "Accept": "application/vnd.github.v3+json"}
 rel_res = requests.post(
     f"https://api.github.com/repos/{repo}/releases",
@@ -730,12 +719,12 @@ if "browser_download_url" not in up_json:
 
 edited_cdn_url = up_json["browser_download_url"]
 
-# 9. Notify WordPress Dashboard over IPv4
+# 10. Notify WordPress Dashboard over IPv4
 payload_dict = {
     "secret": wp_secret,
     "post_id": post_id,
     "edited_url": edited_cdn_url,
-    "broll_count": len(broll_entries)
+    "broll_count": sum(1 for s in scene_plan if s["mode"] != "fullscreen_speaker")
 }
 cb_ok = False
 try:
