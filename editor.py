@@ -164,7 +164,7 @@ dur_cmd2 = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
 duration = float(subprocess.check_output(dur_cmd2).decode().strip())
 print(f"Tightened duration: {duration:.2f}s")
 
-# 3. Complete Speech Transcription & Translation (Fixes 0:28-0:56 missing caption gap)
+# 3. Complete Speech Transcription & Translation
 print("3. Transcribing full audio (0:00 to end)...")
 subprocess.run(["ffmpeg", "-y", "-i", tight_video, "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", tight_wav], check=True)
 with wave.open(tight_wav, "rb") as wf:
@@ -183,7 +183,6 @@ raw_segs, _ = model.transcribe(
 segments = [{"start": float(s.start), "end": float(s.end), "text": s.text.strip()} for s in raw_segs if s.text.strip()]
 print(f"Whisper captured {len(segments)} segments.")
 
-# Polish all segments into crisp English using Script Reference
 if groq_key and len(segments) > 0:
     try:
         seg_payload = [{"id": i, "text": s["text"]} for i, s in enumerate(segments)]
@@ -231,7 +230,6 @@ print("Full English Transcript:", full_spoken_transcript[:350])
 print("4. Planning Creators-Suite motion-graphic scenes...")
 
 def build_default_scenes(dur, topic_str, segs):
-    # Dynamic cadence: Hook (full) -> Split Browser -> Kinetic Full -> Split Flow -> Dark Terminal -> Split Stat -> CTA (full)
     plan = []
     if dur <= 12:
         return [{"start": 0.0, "end": dur, "mode": "split_card", "title": topic_str or "AI INSIGHT", "subtitle": "Key Takeaway", "items": ["Step 1", "Step 2"]}]
@@ -287,10 +285,10 @@ if groq_key and duration >= 10:
                             f"Script Reference: {effective_script[:1200]}\n\n"
                             "Design a sequence of visual scenes covering 0.0s to the end without gaps. Mix these 5 modes dynamically like a high-retention tech/educational video:\n"
                             "1) 'fullscreen_speaker': Full-screen speaker close-up (use for the first 2.5s hook and the final 3-4s CTA).\n"
-                            "2) 'split_card': Clean light grid background with a crisp browser/stat card in the graphic zone + framed speaker. Put the exact stat, number, or core point from that moment in 'title' (max 4 words, e.g. '0.24 Wh & 0.26 ml') and 'subtitle' (max 6 words, e.g. 'Only 5 drops of water').\n"
-                            "3) 'split_flow': Clean light grid background showing 2 or 3 connected step cards in 'items' (e.g. [\"1 Prompt\", \"0.26 ml Water\"] or [\"Plain Idea\", \"Live App\", \"Demo\"]) + framed speaker.\n"
+                            "2) 'split_card': Clean light grid background with a crisp browser/stat card in the graphic zone + framed speaker. Put the exact stat, number, or core point from that moment in 'title' (max 4 words) and 'subtitle' (max 6 words).\n"
+                            "3) 'split_flow': Clean light grid background showing 2 or 3 connected step cards in 'items' (e.g. [\"Prompt\", \"Pattern\", \"Next Word\"]) + framed speaker.\n"
                             "4) 'fullscreen_kinetic': 2-second full-screen bold typography pattern interrupt (use 1-2 times in the middle for punchy emphasis). Put 2 words in 'title' (black) and 2 words in 'subtitle' (blue).\n"
-                            "5) 'terminal_dark': Dark blurred speaker background with a sleek dark code/data terminal card in the center. Put header in 'title' and 2-3 short lines in 'items' (e.g. [\"> GPT-4 Annual Water\", \"> 1.2 Million People\", \"> Data Center Cooling\"]).\n\n"
+                            "5) 'terminal_dark': Dark blurred speaker background with a sleek dark code/data terminal card in the center. Put header in 'title' and 2-3 short lines in 'items'.\n\n"
                             "Return ONLY a valid JSON array of scene objects: [{\"start\": 0.0, \"end\": 2.6, \"mode\": \"fullscreen_speaker\", \"title\": \"\", \"subtitle\": \"\", \"items\": []}]"
                         )
                     },
@@ -347,7 +345,7 @@ for i, sc in enumerate(scene_plan):
 
 # 5. Pillow Motion-Graphic Card & Grid Renderer (Creators Suite Aesthetic)
 def create_grid_canvas():
-    img = Image.new("RGB", (W, H), color=(244, 244, 240))  # #F4F4F0 off-white grid
+    img = Image.new("RGB", (W, H), color=(244, 244, 240))
     draw = ImageDraw.Draw(img)
     grid_step = 64
     line_col = (228, 228, 222)
@@ -355,15 +353,12 @@ def create_grid_canvas():
         draw.line([(x, 0), (x, H)], fill=line_col, width=2)
     for y in range(0, H, grid_step):
         draw.line([(0, y), (W, y)], fill=line_col, width=2)
-    # Subtle architectural guide arcs like video_1.mp4
     draw.arc([-int(W * 0.3), int(H * 0.05), int(W * 1.1), int(H * 0.65)], start=190, end=350, fill=(218, 218, 212), width=2)
     return img
 
 def draw_blue_selection_box(draw, x1, y1, x2, y2, fill_color=(255, 255, 255), border_w=4):
-    # Subtle drop shadow
     draw.rounded_rectangle([x1 + 6, y1 + 10, x2 + 6, y2 + 10], radius=18, fill=(215, 218, 225))
     draw.rounded_rectangle([x1, y1, x2, y2], radius=18, fill=fill_color, outline=(37, 99, 235), width=border_w)
-    # Corner anchor squares (exact Creators Suite / Figma frame handles)
     hs = 12
     for cx, cy in [(x1, y1), (x2, y1), (x1, y2), (x2, y2)]:
         draw.rectangle([cx - hs // 2, cy - hs // 2, cx + hs // 2, cy + hs // 2], fill=(255, 255, 255), outline=(37, 99, 235), width=3)
@@ -379,7 +374,6 @@ def render_graphic_overlay_png(sc, idx):
     subtitle = sc["subtitle"]
     items = sc["items"]
 
-    # Define Graphic Zone & Speaker Frame Coordinates
     if is_long:
         gx1, gy1, gx2, gy2 = 60, 120, 1080, 880
         sx1, sy1, sx2, sy2 = 1130, 120, 1860, 880
@@ -414,7 +408,6 @@ def render_graphic_overlay_png(sc, idx):
         return png_path, None
 
     if mode == "terminal_dark":
-        # Transparent PNG with dark sleek code/data card centered
         img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
         cw = 1100 if is_long else 900
@@ -424,7 +417,6 @@ def render_graphic_overlay_png(sc, idx):
         cx2, cy2 = cx1 + cw, cy1 + ch
 
         draw.rounded_rectangle([cx1, cy1, cx2, cy2], radius=22, fill=(17, 24, 39, 245), outline=(59, 130, 246, 255), width=4)
-        # Window dots
         for di, dcol in enumerate([(239, 68, 68), (245, 158, 11), (34, 197, 94)]):
             draw.ellipse([cx1 + 26 + di * 26, cy1 + 22, cx1 + 42 + di * 26, cy1 + 38], fill=dcol)
 
@@ -444,12 +436,10 @@ def render_graphic_overlay_png(sc, idx):
         img.save(png_path)
         return png_path, None
 
-    # Split-Screen Modes ('split_card' or 'split_flow')
     img = create_grid_canvas()
     draw = ImageDraw.Draw(img)
 
     if mode == "split_flow" and len(items) >= 2:
-        # Top section header
         f_sec = get_font(44, bold=True)
         sec_title = title[:28]
         bb = draw.textbbox((0, 0), sec_title, font=f_sec)
@@ -475,7 +465,6 @@ def render_graphic_overlay_png(sc, idx):
                 outline=(37, 99, 235) if is_active else (203, 213, 225),
                 width=4 if is_active else 2
             )
-            # Blue rounded icon badge inside card
             ic_sz = 96
             ic_x1 = (bx1 + bx2 - ic_sz) // 2
             ic_y1 = cy1 + 48
@@ -485,7 +474,6 @@ def render_graphic_overlay_png(sc, idx):
             nb = draw.textbbox((0, 0), num_txt, font=f_num)
             draw.text(((bx1 + bx2 - (nb[2] - nb[0])) // 2, ic_y1 + 25), num_txt, fill=(255, 255, 255), font=f_num)
 
-            # Label below icon
             lbl_lines = wrap_lines(draw, items[ci], f_item, card_w - 28)
             ly = ic_y1 + ic_sz + 36
             for ll in lbl_lines[:2]:
@@ -493,7 +481,6 @@ def render_graphic_overlay_png(sc, idx):
                 draw.text(((bx1 + bx2 - (lb[2] - lb[0])) // 2, ly), ll, fill=(17, 24, 39), font=f_item)
                 ly += 44
 
-            # Arrow between cards
             if ci < n_cards - 1:
                 ax1 = bx2 + 8
                 ax2 = bx2 + gap - 8
@@ -501,12 +488,10 @@ def render_graphic_overlay_png(sc, idx):
                 draw.line([(ax1, ay), (ax2, ay)], fill=(17, 24, 39), width=4)
                 draw.polygon([(ax2, ay), (ax2 - 12, ay - 9), (ax2 - 12, ay + 9)], fill=(17, 24, 39))
     else:
-        # Mode: 'split_card' (Clean Browser / Stat Window with Blue Selection Box & Cursor)
         card_x1, card_y1 = gx1 + 30, gy1 + 80
         card_x2, card_y2 = gx2 - 30, gy2 - 90
         draw_blue_selection_box(draw, card_x1, card_y1, card_x2, card_y2, fill_color=(255, 255, 255), border_w=4)
 
-        # Top macOS browser bar
         for di, dcol in enumerate([(239, 68, 68), (245, 158, 11), (34, 197, 94)]):
             draw.ellipse([card_x1 + 28 + di * 26, card_y1 + 24, card_x1 + 44 + di * 26, card_y1 + 40], fill=dcol)
         draw.line([(card_x1, card_y1 + 62), (card_x2, card_y1 + 62)], fill=(226, 232, 240), width=2)
@@ -527,19 +512,17 @@ def render_graphic_overlay_png(sc, idx):
                 draw.text((card_x1 + 44, ty), sl, fill=(71, 85, 105), font=f_sub)
                 ty += 48
 
-        # Decorative clean UI skeleton bars + blue pill badge at bottom of card
         pill_y = card_y2 - 96
         draw.rounded_rectangle([card_x1 + 44, pill_y, card_x1 + 270, pill_y + 54], radius=14, fill=(37, 99, 235))
         f_btn = get_font(26, bold=True)
         draw.text((card_x1 + 74, pill_y + 13), "VERIFIED DATA", fill=(255, 255, 255), font=f_btn)
         draw_cursor_arrow(draw, card_x2 - 36, card_y2 - 28)
 
-    # Draw Blue Selection Frame Around Speaker Box Area
     draw_blue_selection_box(draw, sx1, sy1, sx2, sy2, fill_color=(15, 23, 42), border_w=5)
     img.save(png_path)
     return png_path, (sx1, sy1, sx2 - sx1, sy2 - sy1)
 
-# 6. Render Each Scene Segment & Concatenate Cleanly
+# 6. Render Each Scene Segment & Concatenate Cleanly (Fixed scale2ref unconnected pad error)
 print("5. Rendering Creators-Suite motion-graphic segments...")
 seg_files = []
 for idx, sc in enumerate(scene_plan):
@@ -561,7 +544,7 @@ for idx, sc in enumerate(scene_plan):
             subprocess.run([
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(seg_dur), "-i", tight_video,
                 "-loop", "1", "-t", str(seg_dur), "-i", png_path,
-                "-filter_complex", "[1:v][0:v]scale2ref[bg][ref];[bg]format=yuv420p[outv]",
+                "-filter_complex", f"[1:v]scale={W}:{H},fps=30,setsar=1,format=yuv420p[outv]",
                 "-map", "[outv]", "-map", "0:a",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "128k", seg_out
@@ -570,13 +553,12 @@ for idx, sc in enumerate(scene_plan):
             subprocess.run([
                 "ffmpeg", "-y", "-ss", str(st), "-t", str(seg_dur), "-i", tight_video,
                 "-loop", "1", "-t", str(seg_dur), "-i", png_path,
-                "-filter_complex", "[0:v]boxblur=24:4,eq=brightness=-0.28[bg];[bg][1:v]overlay=0:0,format=yuv420p[outv]",
+                "-filter_complex", "[0:v]boxblur=24:4,eq=brightness=-0.28[bg];[bg][1:v]overlay=0:0,fps=30,format=yuv420p[outv]",
                 "-map", "[outv]", "-map", "0:a",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
                 "-c:a", "aac", "-b:a", "128k", seg_out
             ], check=True)
         else:
-            # Split-screen: Place speaker cleanly inside the blue-bordered frame on top of the grid canvas
             sx, sy, sw, sh = spk_rect
             pad = 6
             ix, iy, iw, ih = sx + pad, sy + pad, sw - pad * 2, sh - pad * 2
@@ -585,7 +567,7 @@ for idx, sc in enumerate(scene_plan):
                 "-loop", "1", "-t", str(seg_dur), "-i", png_path,
                 "-filter_complex", (
                     f"[0:v]scale={iw}:{ih}:force_original_aspect_ratio=increase,crop={iw}:{ih}[spk];"
-                    f"[1:v][spk]overlay={ix}:{iy},format=yuv420p[outv]"
+                    f"[1:v][spk]overlay={ix}:{iy},fps=30,format=yuv420p[outv]"
                 ),
                 "-map", "[outv]", "-map", "0:a",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
@@ -601,7 +583,7 @@ with open(concat_list, "w") as cf:
 
 subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_list, "-c", "copy", composed_video], check=True)
 
-# 7. Generate Pixel-Exact ASS Subtitles (Clean Typography + Blue Keyword Highlights on Divider)
+# 7. Generate Pixel-Exact ASS Subtitles (Clean Typography + Blue Keyword Highlights)
 print("6. Generating clean ASS subtitles with blue keyword highlights...")
 
 def ass_time(sec):
@@ -618,7 +600,6 @@ def get_scene_mode_at(t_mid):
     return "fullscreen_speaker"
 
 def style_caption_words(words_list, is_light_bg):
-    # Highlight the longest meaningful word in Royal Blue (#2563EB -> BGR &HEB6325&) or Sky Blue (#38BDF8 -> &HF8BD38&)
     blue_tag = r"{\c&HEB6325&}" if is_light_bg else r"{\c&HF8BD38&}"
     base_tag = r"{\c&H271811&}" if is_light_bg else r"{\c&HFFFFFF&}"
     best_i = -1
@@ -671,7 +652,7 @@ for seg in segments:
         mid_t = (st + en) / 2.0
         sc_mode = get_scene_mode_at(mid_t)
         if sc_mode == "fullscreen_kinetic":
-            continue  # Kinetic full-screen text already fills the screen cleanly
+            continue
         is_light = sc_mode in ("split_card", "split_flow")
         st_name = "SplitLight" if is_light else "FullDark"
         formatted_txt = style_caption_words(chunk, is_light)
