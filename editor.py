@@ -1,6 +1,19 @@
-import os, re, json, wave, subprocess, requests
+import os, re, json, wave, socket, subprocess, requests
 import numpy as np
 from faster_whisper import WhisperModel
+
+# Force IPv4 on GitHub Actions runners (fixes [Errno 101] Network is unreachable on IPv6 domains)
+try:
+    import urllib3.util.connection as urllib3_cn
+    urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    subprocess.run(["pip", "install", "-q", "pillow"], check=True)
+    from PIL import Image, ImageDraw, ImageFont
 
 post_id = os.environ["POST_ID"]
 topic = os.environ.get("TOPIC", "").strip()[:120]
@@ -19,9 +32,9 @@ W, H = (1920, 1080) if is_long else (1080, 1920)
 broll_w = W
 broll_h = H if is_long else (H // 2)  # Long: 1920x1080 | Short: 1080x960 (top half above head)
 
-API_HEADERS = {
-    "User-Agent": "BrolfyAIStudio/3.1 (https://brolfyai.site; admin@brolfyai.site)",
-    "Accept": "application/json"
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "Accept": "*/*"
 }
 
 def parse_explicit_broll_cues(text):
@@ -65,12 +78,30 @@ srt_file = f"subs_{post_id}.srt"
 broll_composed = f"broll_{post_id}.mp4"
 out_file = f"edited_{post_id}.mp4"
 
-# 1. Download & Normalize Raw Video to Constant 30fps
-print(f"1. Downloading & normalizing video ({video_format.upper()} {W}x{H})...")
-r = requests.get(raw_url, headers=API_HEADERS, stream=True)
-with open(raw_file, "wb") as f:
-    for chunk in r.iter_content(chunk_size=8192):
-        f.write(chunk)
+# 1. Download Raw Video over IPv4 (requests + curl -4 fallback)
+print(f"1. Downloading raw video over IPv4 from {raw_url}...")
+downloaded = False
+try:
+    r = requests.get(raw_url, headers=BROWSER_HEADERS, stream=True, timeout=60)
+    if r.status_code == 200:
+        with open(raw_file, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                if chunk:
+                    f.write(chunk)
+        if os.path.exists(raw_file) and os.path.getsize(raw_file) > 10000:
+            downloaded = True
+except Exception as dl_err:
+    print("Python IPv4 download warning, trying curl -4:", dl_err)
+
+if not downloaded:
+    subprocess.run([
+        "curl", "-4", "-fSL", "--retry", "3",
+        "-A", BROWSER_HEADERS["User-Agent"],
+        "-o", raw_file, raw_url
+    ], check=True)
+
+if not os.path.exists(raw_file) or os.path.getsize(raw_file) < 10000:
+    raise RuntimeError("Failed to download raw video file (empty or blocked).")
 
 subprocess.run([
     "ffmpeg", "-y", "-i", raw_file,
@@ -86,7 +117,7 @@ raw_duration = float(subprocess.check_output(dur_cmd).decode().strip())
 print(f"Original duration: {raw_duration:.2f}s")
 
 # 2. Waveform-Based Jump-Cut: Remove Pauses (>0.35s) & Isolated Fillers (hmm/ahh)
-print("2. Removing pauses & isolated fillers (hmm/ahh)...")
+print("2. Removing pauses & isolated fillers...")
 sil_proc = subprocess.run(
     ["ffmpeg", "-i", cfr_file, "-af", "silencedetect=noise=-32dB:d=0.35", "-f", "null", "-"],
     capture_output=True, text=True
@@ -122,7 +153,7 @@ for idx, (st, en) in enumerate(speech_blocks):
         clean_blocks.append([st, en])
 
 if 1 <= len(clean_blocks) <= 60:
-    print(f"Jump-cutting into {len(clean_blocks)} tight speech segments...")
+    print(f"Jump-cutting into {len(clean_blocks)} speech segments...")
     fc_lines = []
     concat_in = []
     for idx, (st, en) in enumerate(clean_blocks):
@@ -176,7 +207,7 @@ if groq_key and len(segments) > 0:
                         "role": "system",
                         "content": (
                             "Convert every subtitle segment's 'text' into clean, natural English "
-                            "(fixing any Hindi/Hinglish words or phonetic transcription errors using the Script Reference if provided). "
+                            "(fixing any Hindi/Hinglish words or phonetic errors using the Script Reference if provided). "
                             "Keep the exact same 'id' numbers and concise length. "
                             "Return ONLY a valid JSON array: [{\"id\": 0, \"text\": \"...\"}]"
                         )
@@ -232,7 +263,7 @@ with open(srt_file, "w", encoding="utf-8") as srt:
     for i, (st, en, txt) in enumerate(caption_chunks, start=1):
         srt.write(f"{i}\n{fmt_time(st)} --> {fmt_time(en)}\n{txt}\n\n")
 
-# 4. Universal Topic-Agnostic Scene & B-Roll Planner
+# 4. Universal Scene & B-Roll Planner
 def universal_keyword_fallback(text_snippet, fallback_topic):
     stop = {
         "this", "that", "with", "from", "have", "what", "when", "where", "which", "their",
@@ -252,7 +283,7 @@ planned_brolls = []
 dynamic_avoid_words = []
 
 if len(explicit_cues) > 0:
-    print(f"4A. Using {len(explicit_cues)} explicit [BROLL] tags from script...")
+    print(f"4A. Using {len(explicit_cues)} explicit [BROLL] tags...")
     cue_times = [round(max(0.8, min(duration - 3.8, c["rel_pos"] * duration)), 2) for c in explicit_cues]
     if groq_key and len(segments) > 0:
         try:
@@ -405,7 +436,7 @@ print(f"Detected Video Topic: '{detected_topic}'")
 for idx, pb in enumerate(planned_brolls):
     print(f"  Scene {idx+1} ({pb['start']}s-{pb['end']}s): 2w='{pb['video_2w']}' | 1w='{pb['video_1w']}' | card='{pb['headline']}'")
 
-# 5. Fetch Tag-Validated Stock Video / Photo / Safe Kinetic Card
+# 5. Fetch Tag-Validated Stock Video / Photo / Pillow Kinetic Card
 TECHNICAL_NOISE_WORDS = ("diagram", "chart", "graph", "scheme", "svg", "logo", "icon", "vector", "table", "screenshot", "greenscreen", "template")
 ALL_AVOID_WORDS = tuple(set(TECHNICAL_NOISE_WORDS + tuple(dynamic_avoid_words)))
 used_media_ids = set()
@@ -441,7 +472,7 @@ def try_pixabay_video(query, req_tags, idx, out_mp4):
     try:
         px = requests.get(
             "https://pixabay.com/api/videos/",
-            headers=API_HEADERS,
+            headers=BROWSER_HEADERS,
             params={"key": pixabay_key, "q": query, "safesearch": "true", "per_page": 10},
             timeout=15
         )
@@ -458,11 +489,12 @@ def try_pixabay_video(query, req_tags, idx, out_mp4):
                 or vids.get("large", {}).get("url")
             )
             if link:
-                vr = requests.get(link, headers=API_HEADERS, stream=True, timeout=20)
+                vr = requests.get(link, headers=BROWSER_HEADERS, stream=True, timeout=25)
                 if vr.status_code == 200:
                     with open(raw_vid, "wb") as bf:
                         for ch in vr.iter_content(chunk_size=8192):
-                            bf.write(ch)
+                            if ch:
+                                bf.write(ch)
                     if os.path.getsize(raw_vid) > 40000:
                         subprocess.run([
                             "ffmpeg", "-y", "-stream_loop", "-1", "-i", raw_vid,
@@ -484,7 +516,7 @@ def try_pixabay_photo(query, req_tags, idx, out_mp4):
     try:
         px_img = requests.get(
             "https://pixabay.com/api/",
-            headers=API_HEADERS,
+            headers=BROWSER_HEADERS,
             params={"key": pixabay_key, "q": query, "image_type": "photo", "safesearch": "true", "per_page": 10},
             timeout=15
         )
@@ -494,7 +526,7 @@ def try_pixabay_photo(query, req_tags, idx, out_mp4):
                 pick = hits[0]
                 img_url = pick.get("largeImageURL")
                 if img_url:
-                    ir = requests.get(img_url, headers=API_HEADERS, timeout=15)
+                    ir = requests.get(img_url, headers=BROWSER_HEADERS, timeout=15)
                     if ir.status_code == 200 and len(ir.content) > 25000:
                         with open(raw_img, "wb") as imf:
                             imf.write(ir.content)
@@ -505,6 +537,45 @@ def try_pixabay_photo(query, req_tags, idx, out_mp4):
     except Exception as e:
         print(f"  Pixabay photo skip ({query}):", e)
     return False
+
+def generate_pillow_card_mp4(headline, subline, idx, out_mp4):
+    card_png = f"card_{idx}.png"
+    clean_head = re.sub(r"[^A-Za-z0-9 %$+-]+", "", headline).strip().upper()[:24] or "KEY POINT"
+    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", subline).strip().upper()[:28]
+
+    img = Image.new("RGB", (broll_w, broll_h), color=(9, 13, 22))
+    draw = ImageDraw.Draw(img)
+
+    box_h = 220
+    box_y1 = (broll_h - box_h) // 2
+    box_y2 = box_y1 + box_h
+    draw.rectangle([50, box_y1, broll_w - 50, box_y2], fill=(30, 41, 59))
+    draw.rectangle([50, box_y1, broll_w - 50, box_y1 + 10], fill=(56, 189, 248))
+
+    font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+    try:
+        head_font = ImageFont.truetype(font_path, 54 if is_long else 46)
+        sub_font = ImageFont.truetype(font_path, 28 if is_long else 24)
+    except Exception:
+        head_font = ImageFont.load_default()
+        sub_font = ImageFont.load_default()
+
+    hb = draw.textbbox((0, 0), clean_head, font=head_font)
+    hw = hb[2] - hb[0]
+    draw.text(((broll_w - hw) // 2, box_y1 + 48), clean_head, fill=(250, 204, 21), font=head_font)
+
+    sb = draw.textbbox((0, 0), clean_sub, font=sub_font)
+    sw = sb[2] - sb[0]
+    draw.text(((broll_w - sw) // 2, box_y1 + 132), clean_sub, fill=(226, 232, 240), font=sub_font)
+
+    img.save(card_png)
+    subprocess.run([
+        "ffmpeg", "-y", "-loop", "1", "-i", card_png,
+        "-t", "4", "-r", "30",
+        "-vf", f"scale={broll_w}:{broll_h},format=yuv420p",
+        "-c:v", "libx264", "-preset", "fast", out_mp4
+    ], check=True)
+    print(f"  -> Generated Pillow Motion Card: {clean_head}")
 
 def build_broll_clip(pb, idx):
     final_clip = f"norm_br_{idx}.mp4"
@@ -524,37 +595,17 @@ def build_broll_clip(pb, idx):
         if try_pixabay_video(detected_topic, rtags, idx, final_clip):
             return final_clip
 
-    # Safe Static-Dimension Kinetic Card (No invalid 't' variable in drawbox & no '%' expansion bug)
-    clean_head = re.sub(r"[^A-Za-z0-9 $+-]+", "", headline.replace("%", " PERCENT")).strip().upper()[:24] or "KEY POINT"
-    clean_sub = re.sub(r"[^A-Za-z0-9 ]+", "", subline).strip().upper()[:28]
-    box_w = broll_w - 100
-    box_h = 220
-    box_y = (broll_h - box_h) // 2
-    head_sz = 54 if is_long else 46
-    sub_sz = 28 if is_long else 24
-    vf_card = (
-        f"drawbox=x=50:y={box_y}:w={box_w}:h={box_h}:color=#1e293b@0.96:t=fill,"
-        f"drawbox=x=50:y={box_y}:w={box_w}:h=10:color=#38bdf8@1.0:t=fill,"
-        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:"
-        f"text='{clean_head}':fontcolor=#facc15:fontsize={head_sz}:x=(w-text_w)/2:y={box_y + 48},"
-        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:expansion=none:"
-        f"text='{clean_sub}':fontcolor=#e2e8f0:fontsize={sub_sz}:x=(w-text_w)/2:y={box_y + 132},"
-        f"format=yuv420p"
-    )
-    subprocess.run([
-        "ffmpeg", "-y", "-f", "lavfi",
-        "-i", f"color=c=#090d16:s={broll_w}x{broll_h}:d=4:r=30",
-        "-vf", vf_card,
-        "-t", "4", "-c:v", "libx264", "-preset", "fast", final_clip
-    ], check=True)
-    print(f"  -> Generated Motion Card: {clean_head}")
+    generate_pillow_card_mp4(headline, subline, idx, final_clip)
     return final_clip
 
 broll_entries = []
 for idx, pb in enumerate(planned_brolls):
-    clip_path = build_broll_clip(pb, idx)
-    if clip_path and os.path.exists(clip_path):
-        broll_entries.append((pb["start"], pb["end"], clip_path))
+    try:
+        clip_path = build_broll_clip(pb, idx)
+        if clip_path and os.path.exists(clip_path):
+            broll_entries.append((pb["start"], pb["end"], clip_path))
+    except Exception as e:
+        print(f"  B-roll slot {idx+1} skipped due to error:", e)
 
 # 6. Overlay B-Roll Above Head (Shifts camera down 360px during Short B-roll so eyes stay visible)
 if len(broll_entries) > 0 and duration >= 5:
@@ -601,40 +652,80 @@ font_size = 13 if is_long else 11
 margin_v = 35 if is_long else 45
 style = f"FontName=DejaVu Sans,FontSize={font_size},Bold=1,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H80000000,BorderStyle=3,Outline=2,Alignment=2,MarginV={margin_v}"
 
-subprocess.run([
-    "ffmpeg", "-y", "-i", working_video,
-    "-vf", f"subtitles={srt_file}:force_style='{style}'",
-    "-af", "loudnorm",
-    "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-    "-c:a", "aac", "-b:a", "128k",
-    out_file
-], check=True)
+try:
+    subprocess.run([
+        "ffmpeg", "-y", "-i", working_video,
+        "-vf", f"subtitles={srt_file}:force_style='{style}'",
+        "-af", "loudnorm",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:a", "aac", "-b:a", "128k",
+        out_file
+    ], check=True)
+except Exception as sub_err:
+    print("Subtitle filter fallback:", sub_err)
+    subprocess.run([
+        "ffmpeg", "-y", "-i", working_video,
+        "-af", "loudnorm",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:a", "aac", "-b:a", "128k",
+        out_file
+    ], check=True)
 
 # 8. Upload Final Video to GitHub Releases
 print("7. Uploading final video to GitHub Releases...")
-headers = {"Authorization": f"token {gh_token}", "Accept": "application/vnd.github.v3+json"}
+gh_headers = {"Authorization": f"token {gh_token}", "Accept": "application/vnd.github.v3+json"}
 rel_res = requests.post(
     f"https://api.github.com/repos/{repo}/releases",
-    headers=headers,
+    headers=gh_headers,
     json={"tag_name": f"v-{post_id}", "name": f"Video {post_id}"}
 )
 if rel_res.status_code not in [200, 201]:
-    rel_res = requests.get(f"https://api.github.com/repos/{repo}/releases/tags/v-{post_id}", headers=headers)
+    rel_res = requests.get(f"https://api.github.com/repos/{repo}/releases/tags/v-{post_id}", headers=gh_headers)
 
-upload_url = rel_res.json()["upload_url"].split("{")[0]
+rel_json = rel_res.json()
+if "upload_url" not in rel_json:
+    raise RuntimeError(f"GitHub Release creation failed: {rel_json}")
+
+upload_url = rel_json["upload_url"].split("{")[0]
 with open(out_file, "rb") as vf:
     up_res = requests.post(
         f"{upload_url}?name={out_file}",
         headers={"Authorization": f"token {gh_token}", "Content-Type": "video/mp4"},
         data=vf
     )
-edited_cdn_url = up_res.json()["browser_download_url"]
+up_json = up_res.json()
+if "browser_download_url" not in up_json:
+    raise RuntimeError(f"GitHub asset upload failed: {up_json}")
 
-# 9. Notify WordPress Dashboard
-requests.post(wp_callback, json={
+edited_cdn_url = up_json["browser_download_url"]
+
+# 9. Notify WordPress Dashboard over IPv4 (with curl -4 fallback)
+payload_dict = {
     "secret": wp_secret,
     "post_id": post_id,
     "edited_url": edited_cdn_url,
     "broll_count": len(broll_entries)
-})
+}
+cb_ok = False
+try:
+    cb_res = requests.post(
+        wp_callback,
+        headers={"User-Agent": BROWSER_HEADERS["User-Agent"], "Content-Type": "application/json"},
+        json=payload_dict,
+        timeout=20
+    )
+    print("Callback HTTP status:", cb_res.status_code)
+    cb_ok = (200 <= cb_res.status_code < 300)
+except Exception as cb_err:
+    print("Python callback warning, trying curl -4:", cb_err)
+
+if not cb_ok:
+    subprocess.run([
+        "curl", "-4", "-sS", "-X", "POST",
+        "-H", "Content-Type: application/json",
+        "-A", BROWSER_HEADERS["User-Agent"],
+        "-d", json.dumps(payload_dict),
+        wp_callback
+    ], check=False)
+
 print("SUCCESS:", edited_cdn_url)
